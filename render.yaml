@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: siteshield-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: SUPABASE_URL
+        value: https://lnbndxawnxcvgootbgbm.supabase.co
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SITESHIELD_API_KEY
+        sync: false

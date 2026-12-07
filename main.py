@@ -1,0 +1,1282 @@
+"""
+SiteShield backend — automated construction site diary.
+
+FastAPI service that ingests site notes (typed or voice) from the SiteShield
+Flutter client, auto-classifies them into diary categories, stores them with
+optional photo/file attachments, and rolls them up into a daily site diary.
+
+Contract (from Mario's original Perplexity session, 2 Oct 2026):
+  POST /ingest          multipart/form-data: user_id, project_id, raw_text
+                        (required); title, source, file (optional).
+                        Returns the stored record including `category`.
+  GET  /ingest          list records (filters + pagination)
+  GET  /ingest/{id}     fetch one record
+  PATCH /ingest/{id}    update status (new/reviewed/actioned/closed)
+  GET  /projects/{project_id}/diary?date=YYYY-MM-DD   daily diary rollup
+  GET  /projects        list projects
+  POST /projects        create a project (project_name, project_code,
+                        address, client_name, user_id)
+  GET  /projects/{project_id}/snags   snags for a project
+  POST /snags           create a snag (ingest also accepts
+                        ?create_snag=true to open one for defect notes)
+  POST /ingest/voice    audio upload -> transcript/translation -> record
+  GET  /                health check
+  /docs                 Swagger UI
+
+Persistence:
+  - Supabase (Postgres via supabase-py) when SUPABASE_URL and SUPABASE_KEY
+    environment variables are set. Matches Mario's live schema: projects
+    (uuid id), daily_logs (diary of record — ingest mirrors each note into
+    the day's log, best-effort), snags, site_records, attachments.
+    project_id must be a UUID of an existing project in this mode.
+  - Local SQLite fallback otherwise, so the service runs anywhere with
+    zero configuration (Replit, Railway, Render, a laptop). SQLite mode
+    accepts free-text project ids and mirrors the same tables.
+
+Auth:
+  - X-API-Key header checked against SITESHIELD_API_KEY when that env var
+    is set. When unset the API runs in documented dev mode (no auth) so
+    local testing works out of the box. Set the key before deploying
+    publicly.
+
+Known historical bug fixed here: an earlier backend expected a JSON body
+while the Flutter client sent multipart/form-data, producing HTTP 500s.
+Every ingest endpoint below accepts multipart form-data explicitly.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sqlite3
+import uuid
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("siteshield")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB_PATH = str(BASE_DIR / "siteshield.db")
+DEFAULT_UPLOAD_DIR = str(BASE_DIR / "uploads")
+
+CATEGORIES = ("safety", "defect", "quality", "progress", "environmental", "general")
+STATUSES = ("new", "reviewed", "actioned", "closed")
+
+# --------------------------------------------------------------------------
+# Classification engine
+#
+# Weighted keyword scoring. Each category owns a dict of keyword/phrase ->
+# weight. Matching is case-insensitive and word-boundary aware for single
+# words; multi-word phrases match as substrings. The winning category is the
+# highest total weight; ties break by CATEGORY_PRIORITY (safety first: on a
+# building site a safety signal must never lose to a progress signal).
+# Confidence = winning weight / total matched weight across all categories,
+# so a note matching only one category scores 1.0.
+# --------------------------------------------------------------------------
+
+CATEGORY_PRIORITY = ("safety", "defect", "environmental", "quality", "progress", "general")
+
+KEYWORDS: dict[str, dict[str, float]] = {
+    "safety": {
+        "scaffold": 3.0, "fall": 3.0, "hazard": 3.0, "unsafe": 3.0,
+        "injury": 3.0, "injured": 3.0, "accident": 3.0, "near miss": 3.0,
+        "not secured": 3.0, "unsecured": 3.0, "harness": 2.5,
+        "permit to dig": 2.5, "confined space": 2.5, "hot works": 2.5,
+        "ppe": 2.0, "hard hat": 2.0, "hi-vis": 2.0, "hi vis": 2.0,
+        "guardrail": 2.5, "edge protection": 2.5, "trip hazard": 3.0,
+        "fire": 2.5, "asbestos": 3.0, "gas leak": 3.0, "electric shock": 3.0,
+        "rams": 1.5, "toolbox talk": 1.5, "risk assessment": 2.0,
+        "danger": 2.5, "dangerous": 2.5, "collapse": 3.0, "collapsed": 3.0,
+        "ladder": 1.5, "excavation unsupported": 3.0, "shoring": 1.5,
+    },
+    "defect": {
+        "crack": 3.0, "cracked": 3.0, "damage": 2.5, "damaged": 2.5,
+        "water damage": 3.0, "leak": 2.5, "leaking": 2.5, "broken": 2.5,
+        "defect": 3.0, "snag": 2.5, "snagging": 2.5, "fault": 2.0,
+        "faulty": 2.5, "not working": 2.0, "failed": 2.0, "failure": 2.0,
+        "damp": 2.0, "mould": 2.0, "mold": 2.0, "stain": 1.5,
+        "misaligned": 2.0, "out of plumb": 2.5, "out of level": 2.5,
+        "missing": 1.5, "loose": 1.5, "chipped": 2.0, "scratched": 1.5,
+        "dent": 1.5, "dented": 1.5, "hole": 1.5, "gap": 1.0,
+        "repair": 1.5, "rectify": 2.0, "remedial": 2.0, "make good": 2.0,
+        "settlement": 2.0, "subsidence": 2.5, "spalling": 2.5,
+        "delamination": 2.5, "blown": 1.5,
+    },
+    "quality": {
+        "smudge": 2.0, "smudges": 2.0, "smudged": 2.0, "finish": 1.5,
+        "finishes": 1.5, "tolerance": 2.0, "tolerances": 2.0,
+        "workmanship": 2.5, "poor quality": 2.5, "standard": 1.0,
+        "specification": 1.5, "spec": 1.0, "inspection": 1.5,
+        "inspect": 1.5, "sign off": 2.0, "signed off": 2.0,
+        "benchmark": 2.0, "sample panel": 2.0, "mock-up": 2.0, "mockup": 2.0,
+        "uneven": 2.0, "rough": 1.5, "smooth": 1.0, "lipping": 2.5,
+        "grout": 1.5, "sealant": 1.5, "paint run": 2.0, "overspray": 2.0,
+        "mortar smudges": 2.5, "clean": 1.0, "tidy": 1.0,
+        "rework": 2.5, "redo": 2.0, "reject": 2.0, "rejected": 2.0,
+    },
+    "progress": {
+        "completed": 2.5, "complete": 2.0, "finished": 2.0, "installed": 2.0,
+        "brickwork": 2.0, "blockwork": 2.0, "concrete pour": 2.5,
+        "poured": 2.0, "erected": 2.0, "framing": 1.5, "framed": 2.0,
+        "roof": 1.0, "roofing": 1.5, "tiling": 1.5, "tiled": 1.5,
+        "plastered": 2.0, "plastering": 1.5, "first fix": 2.0,
+        "second fix": 2.0, "fit-out": 1.5, "fit out": 1.5,
+        "delivered": 1.5, "delivery": 1.0, "on programme": 2.0,
+        "ahead of programme": 2.5, "behind programme": 2.0, "delay": 1.5,
+        "delayed": 1.5, "started": 1.5, "commenced": 1.5, "underway": 1.5,
+        "milestone": 2.0, "handover": 2.0, "plot": 1.0, "foundation": 1.5,
+        "foundations": 1.5, "drainage installed": 2.5, "ducting": 1.5,
+        "cabling": 1.5, "cladding": 1.5, "joinery": 1.5, "mvhr": 1.5,
+    },
+    "environmental": {
+        "rain": 2.5, "heavy rain": 3.0, "storm": 2.5, "flood": 3.0,
+        "flooding": 3.0, "drainage": 2.0, "blocked drain": 3.0,
+        "drainage blocked": 3.0, "water ingress": 2.5, "puddle": 2.0,
+        "standing water": 2.5, "mud": 1.5, "muddy": 1.5, "frost": 2.0,
+        "snow": 2.0, "ice": 1.5, "wind": 1.5, "high winds": 2.5,
+        "heat": 1.5, "heatwave": 2.5, "dust": 1.5, "noise": 1.5,
+        "spill": 2.5, "oil spill": 3.0, "diesel spill": 3.0,
+        "contamination": 2.5, "contaminated": 2.5, "waste": 1.5,
+        "skip": 1.0, "recycling": 1.5, "wildlife": 2.0, "nesting": 2.0,
+        "tree": 1.0, "roots": 1.5, "weather": 1.5, "groundwater": 2.0,
+        "water table": 2.0, "silt": 2.0, "runoff": 2.0,
+    },
+    "general": {},
+}
+
+
+def _keyword_matches(text_lower: str, keyword: str) -> bool:
+    if " " in keyword or "-" in keyword:
+        return keyword in text_lower
+    return re.search(rf"\b{re.escape(keyword)}\b", text_lower) is not None
+
+
+def classify(raw_text: str) -> dict[str, Any]:
+    """Classify a site note. Returns category, confidence, matched keywords, scores."""
+    text_lower = (raw_text or "").lower()
+    scores: dict[str, float] = {}
+    matched: dict[str, list[str]] = {}
+    for category, keywords in KEYWORDS.items():
+        total = 0.0
+        hits: list[str] = []
+        for keyword, weight in keywords.items():
+            if _keyword_matches(text_lower, keyword):
+                total += weight
+                hits.append(keyword)
+        if total > 0:
+            scores[category] = total
+            matched[category] = hits
+
+    if not scores:
+        return {
+            "category": "general",
+            "confidence": 0.0,
+            "matched_keywords": [],
+            "scores": {},
+        }
+
+    best = max(scores.values())
+    winners = [c for c, s in scores.items() if s == best]
+    category = next(c for c in CATEGORY_PRIORITY if c in winners)
+    total_weight = sum(scores.values())
+    confidence = round(best / total_weight, 3) if total_weight else 0.0
+    return {
+        "category": category,
+        "confidence": confidence,
+        "matched_keywords": matched.get(category, []),
+        "scores": {k: round(v, 2) for k, v in scores.items()},
+    }
+
+
+# --------------------------------------------------------------------------
+# Storage layer
+# --------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class SQLiteStore:
+    """Local SQLite persistence — the zero-config fallback."""
+
+    requires_uuid_project_id = False
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS site_records (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    title TEXT,
+                    raw_text TEXT NOT NULL,
+                    source TEXT,
+                    category TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0,
+                    matched_keywords TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'new',
+                    language TEXT,
+                    transcript TEXT,
+                    translation TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_records_project ON site_records(project_id);
+                CREATE INDEX IF NOT EXISTS idx_records_category ON site_records(category);
+                CREATE INDEX IF NOT EXISTS idx_records_created ON site_records(created_at);
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id TEXT PRIMARY KEY,
+                    record_id TEXT NOT NULL REFERENCES site_records(id) ON DELETE CASCADE,
+                    filename TEXT NOT NULL,
+                    content_type TEXT,
+                    size_bytes INTEGER,
+                    storage_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_attachments_record ON attachments(record_id);
+                CREATE TABLE IF NOT EXISTS daily_logs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    user_id TEXT,
+                    log_date TEXT NOT NULL,
+                    weather_summary TEXT,
+                    headcount INTEGER,
+                    raw_transcript TEXT,
+                    original_language TEXT,
+                    formatted_english_summary TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_id, log_date)
+                );
+                CREATE TABLE IF NOT EXISTS snags (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    plot_or_location TEXT,
+                    trade_assigned TEXT,
+                    description TEXT,
+                    severity TEXT,
+                    media_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_snags_project ON snags(project_id);
+                """
+            )
+            # Align the projects table with Mario's Supabase schema.
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+            for col in ("user_id", "project_name", "project_code", "address", "client_name"):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE projects ADD COLUMN {col} TEXT")
+
+    # -- records ----------------------------------------------------------
+    def create_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        import json
+
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO projects (id, name, created_at) VALUES (?, ?, ?)",
+                (record["project_id"], record["project_id"], record["created_at"]),
+            )
+            conn.execute(
+                """INSERT INTO site_records
+                   (id, user_id, project_id, title, raw_text, source, category,
+                    confidence, matched_keywords, status, language, transcript,
+                    translation, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    record["id"], record["user_id"], record["project_id"],
+                    record.get("title"), record["raw_text"], record.get("source"),
+                    record["category"], record["confidence"],
+                    json.dumps(record.get("matched_keywords", [])),
+                    record["status"], record.get("language"),
+                    record.get("transcript"), record.get("translation"),
+                    record["created_at"], record["updated_at"],
+                ),
+            )
+        return self.get_record(record["id"])  # type: ignore[return-value]
+
+    def get_record(self, record_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM site_records WHERE id = ?", (record_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            record = self._row_to_record(row)
+            record["attachments"] = self._attachments_for(conn, record_id)
+            return record
+
+    def list_records(
+        self,
+        project_id: Optional[str] = None,
+        category: Optional[str] = None,
+        status: Optional[str] = None,
+        user_id: Optional[str] = None,
+        date: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if date:
+            clauses.append("substr(created_at, 1, 10) = ?")
+            params.append(date)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM site_records {where}", params
+            ).fetchone()["n"]
+            rows = conn.execute(
+                f"SELECT * FROM site_records {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            records = []
+            for row in rows:
+                record = self._row_to_record(row)
+                record["attachments"] = self._attachments_for(conn, record["id"])
+                records.append(record)
+            return records, int(total)
+
+    def update_status(self, record_id: str, status: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE site_records SET status = ?, updated_at = ? WHERE id = ?",
+                (status, _now_iso(), record_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_record(record_id)
+
+    # -- attachments --------------------------------------------------------
+    def create_attachment(self, attachment: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO attachments
+                   (id, record_id, filename, content_type, size_bytes, storage_path, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    attachment["id"], attachment["record_id"], attachment["filename"],
+                    attachment.get("content_type"), attachment.get("size_bytes"),
+                    attachment["storage_path"], attachment["created_at"],
+                ),
+            )
+        return attachment
+
+    def _attachments_for(self, conn: sqlite3.Connection, record_id: str) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM attachments WHERE record_id = ? ORDER BY created_at", (record_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:
+        import json
+
+        record = dict(row)
+        try:
+            record["matched_keywords"] = json.loads(record.get("matched_keywords") or "[]")
+        except (ValueError, TypeError):
+            record["matched_keywords"] = []
+        return record
+
+    # -- projects / daily logs / snags --------------------------------------
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM projects ORDER BY created_at DESC"
+            ).fetchall()
+            return [self._row_to_project(row) for row in rows]
+
+    def create_project(self, project: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO projects
+                   (id, name, user_id, project_name, project_code, address, client_name, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    project["id"], project.get("project_name"), project.get("user_id"),
+                    project.get("project_name"), project.get("project_code"),
+                    project.get("address"), project.get("client_name"),
+                    project["created_at"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project["id"],)
+            ).fetchone()
+            return self._row_to_project(row)
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        return {
+            "id": data["id"],
+            "user_id": data.get("user_id"),
+            "project_name": data.get("project_name") or data.get("name"),
+            "project_code": data.get("project_code"),
+            "address": data.get("address"),
+            "client_name": data.get("client_name"),
+            "created_at": data.get("created_at"),
+        }
+
+    def upsert_daily_log(self, record: dict[str, Any]) -> None:
+        """Keep daily_logs as the diary of record: one row per project+date,
+        transcripts appended as notes arrive through the day."""
+        log_date = (record.get("created_at") or _now_iso())[:10]
+        summary = record.get("title") or (record.get("raw_text") or "")[:200]
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM daily_logs WHERE project_id = ? AND log_date = ?",
+                (record["project_id"], log_date),
+            ).fetchone()
+            if existing:
+                transcript = "\n".join(
+                    part for part in (existing["raw_transcript"], record.get("raw_text")) if part
+                )
+                conn.execute(
+                    "UPDATE daily_logs SET raw_transcript = ? WHERE id = ?",
+                    (transcript, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO daily_logs
+                       (id, project_id, user_id, log_date, raw_transcript,
+                        original_language, formatted_english_summary, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        _new_id(), record["project_id"], record.get("user_id"),
+                        log_date, record.get("raw_text"),
+                        record.get("language") or "en", summary, _now_iso(),
+                    ),
+                )
+
+    def create_snag(self, snag: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO snags
+                   (id, project_id, plot_or_location, trade_assigned, description,
+                    severity, media_url, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    snag["id"], snag["project_id"], snag.get("plot_or_location"),
+                    snag.get("trade_assigned"), snag.get("description"),
+                    snag.get("severity"), snag.get("media_url"),
+                    snag.get("status", "open"), snag["created_at"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM snags WHERE id = ?", (snag["id"],)
+            ).fetchone()
+            return dict(row)
+
+    def list_snags(self, project_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM snags WHERE project_id = ? ORDER BY created_at DESC",
+                (project_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+
+class ProjectNotFoundError(ValueError):
+    """Raised when a Supabase project_id does not exist in public.projects."""
+
+
+class SupabaseStore:
+    """Supabase (Postgres) persistence via supabase-py.
+
+    Matches Mario's live SiteShield schema (project lnbndxawnxcvgootbgbm):
+    projects(id uuid, user_id uuid, project_name, project_code, address,
+    client_name), daily_logs, snags, variations, profiles, plus the
+    site_records/attachments tables added 2026-12-07. site_records.project_id
+    is a uuid FK, so project ids must be UUIDs and the project row must
+    exist before ingest.
+    """
+
+    requires_uuid_project_id = True
+
+    def __init__(self, url: str, key: str) -> None:
+        from supabase import create_client  # imported lazily
+
+        self.client = create_client(url, key)
+
+    def create_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        existing = (
+            self.client.table("projects")
+            .select("id")
+            .eq("id", record["project_id"])
+            .limit(1)
+            .execute()
+        )
+        if not existing.data:
+            raise ProjectNotFoundError(
+                f"project_id {record['project_id']} not found — create the project first (POST /projects)"
+            )
+        self.client.table("site_records").insert(record).execute()
+        return self.get_record(record["id"])  # type: ignore[return-value]
+
+    def get_record(self, record_id: str) -> Optional[dict[str, Any]]:
+        res = (
+            self.client.table("site_records")
+            .select("*, attachments(*)")
+            .eq("id", record_id)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    def list_records(
+        self,
+        project_id: Optional[str] = None,
+        category: Optional[str] = None,
+        status: Optional[str] = None,
+        user_id: Optional[str] = None,
+        date: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        query = self.client.table("site_records").select(
+            "*, attachments(*)", count="exact"
+        )
+        if project_id:
+            query = query.eq("project_id", project_id)
+        if category:
+            query = query.eq("category", category)
+        if status:
+            query = query.eq("status", status)
+        if user_id:
+            query = query.eq("user_id", user_id)
+        if date:
+            query = query.gte("created_at", f"{date}T00:00:00Z").lt(
+                "created_at", f"{date}T23:59:59.999Z"
+            )
+        res = (
+            query.order("created_at", desc=True)
+            .range(offset, offset + limit - 1)
+            .execute()
+        )
+        return list(res.data or []), int(res.count or 0)
+
+    def update_status(self, record_id: str, status: str) -> Optional[dict[str, Any]]:
+        res = (
+            self.client.table("site_records")
+            .update({"status": status, "updated_at": _now_iso()})
+            .eq("id", record_id)
+            .execute()
+        )
+        if not res.data:
+            return None
+        return self.get_record(record_id)
+
+    def create_attachment(self, attachment: dict[str, Any]) -> dict[str, Any]:
+        self.client.table("attachments").insert(attachment).execute()
+        return attachment
+
+    # -- projects / daily logs / snags --------------------------------------
+    def list_projects(self) -> list[dict[str, Any]]:
+        res = (
+            self.client.table("projects")
+            .select("*")
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return list(res.data or [])
+
+    def create_project(self, project: dict[str, Any]) -> dict[str, Any]:
+        row = {
+            "id": project["id"],
+            "user_id": project.get("user_id"),
+            "project_name": project.get("project_name"),
+            "project_code": project.get("project_code"),
+            "address": project.get("address"),
+            "client_name": project.get("client_name"),
+        }
+        res = self.client.table("projects").insert(row).execute()
+        return res.data[0] if res.data else row
+
+    def upsert_daily_log(self, record: dict[str, Any]) -> None:
+        """daily_logs stays the diary of record: one row per project+date,
+        transcripts appended as notes arrive through the day."""
+        log_date = (record.get("created_at") or _now_iso())[:10]
+        existing = (
+            self.client.table("daily_logs")
+            .select("*")
+            .eq("project_id", record["project_id"])
+            .eq("log_date", log_date)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            row = existing.data[0]
+            transcript = "\n".join(
+                part for part in (row.get("raw_transcript"), record.get("raw_text")) if part
+            )
+            self.client.table("daily_logs").update(
+                {"raw_transcript": transcript}
+            ).eq("id", row["id"]).execute()
+            return
+        user_id = record.get("user_id")
+        try:
+            uuid.UUID(str(user_id))
+        except (ValueError, TypeError, AttributeError):
+            user_id = None  # daily_logs.user_id is uuid; free-text ids can't go in
+        self.client.table("daily_logs").insert(
+            {
+                "project_id": record["project_id"],
+                "user_id": user_id,
+                "log_date": log_date,
+                "raw_transcript": record.get("raw_text"),
+                "original_language": record.get("language") or "en",
+                "formatted_english_summary": record.get("title")
+                or (record.get("raw_text") or "")[:200],
+            }
+        ).execute()
+
+    def create_snag(self, snag: dict[str, Any]) -> dict[str, Any]:
+        row = {
+            "id": snag["id"],
+            "project_id": snag["project_id"],
+            "plot_or_location": snag.get("plot_or_location"),
+            "trade_assigned": snag.get("trade_assigned"),
+            "description": snag.get("description"),
+            "severity": snag.get("severity"),
+            "media_url": snag.get("media_url"),
+            "status": snag.get("status", "open"),
+        }
+        res = self.client.table("snags").insert(row).execute()
+        return res.data[0] if res.data else row
+
+    def list_snags(self, project_id: str) -> list[dict[str, Any]]:
+        res = (
+            self.client.table("snags")
+            .select("*")
+            .eq("project_id", project_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return list(res.data or [])
+
+
+def build_store(db_path: Optional[str] = None) -> Any:
+    """Supabase when configured, SQLite otherwise."""
+    supabase_url = os.environ.get("SUPABASE_URL")
+    supabase_key = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    if supabase_url and supabase_key:
+        logger.info("Using Supabase persistence (%s)", supabase_url)
+        return SupabaseStore(supabase_url, supabase_key)
+    path = db_path or os.environ.get("SITESHIELD_DB_PATH") or DEFAULT_DB_PATH
+    logger.info("Using SQLite persistence at %s", path)
+    return SQLiteStore(path)
+
+
+# --------------------------------------------------------------------------
+# File storage abstraction (local disk now, Supabase Storage when configured)
+# --------------------------------------------------------------------------
+
+class LocalFileStorage:
+    def __init__(self, upload_dir: str) -> None:
+        self.upload_dir = Path(upload_dir)
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+
+    async def save(self, upload: UploadFile, record_id: str) -> dict[str, Any]:
+        safe_name = Path(upload.filename or "upload.bin").name
+        stored_name = f"{record_id}_{_new_id()[:8]}_{safe_name}"
+        destination = self.upload_dir / stored_name
+        content = await upload.read()
+        destination.write_bytes(content)
+        return {
+            "id": _new_id(),
+            "record_id": record_id,
+            "filename": safe_name,
+            "content_type": upload.content_type,
+            "size_bytes": len(content),
+            "storage_path": str(destination),
+            "created_at": _now_iso(),
+        }
+
+
+class SupabaseFileStorage:
+    """Uploads to a Supabase Storage bucket (default: site-attachments)."""
+
+    def __init__(self, url: str, key: str, bucket: str) -> None:
+        from supabase import create_client
+
+        self.client = create_client(url, key)
+        self.bucket = bucket
+
+    async def save(self, upload: UploadFile, record_id: str) -> dict[str, Any]:
+        safe_name = Path(upload.filename or "upload.bin").name
+        stored_name = f"{record_id}/{_new_id()[:8]}_{safe_name}"
+        content = await upload.read()
+        self.client.storage.from_(self.bucket).upload(
+            stored_name, content, {"content-type": upload.content_type or "application/octet-stream"}
+        )
+        return {
+            "id": _new_id(),
+            "record_id": record_id,
+            "filename": safe_name,
+            "content_type": upload.content_type,
+            "size_bytes": len(content),
+            "storage_path": f"supabase://{self.bucket}/{stored_name}",
+            "created_at": _now_iso(),
+        }
+
+
+def build_file_storage(upload_dir: Optional[str] = None) -> Any:
+    supabase_url = os.environ.get("SUPABASE_URL")
+    supabase_key = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    if supabase_url and supabase_key:
+        bucket = os.environ.get("SUPABASE_STORAGE_BUCKET", "site-attachments")
+        return SupabaseFileStorage(supabase_url, supabase_key, bucket)
+    return LocalFileStorage(upload_dir or os.environ.get("UPLOAD_DIR") or DEFAULT_UPLOAD_DIR)
+
+
+# --------------------------------------------------------------------------
+# Voice-note pipeline (stub, wired for Whisper / Deepgram)
+# --------------------------------------------------------------------------
+
+async def transcribe_audio(
+    content: bytes, filename: str, language: Optional[str]
+) -> dict[str, Any]:
+    """Transcribe audio. Real providers activate when their env key is set.
+
+    Returns dict with transcript, translation, language, provider, stub flag.
+    Translation to English is performed by the same provider call where
+    supported (Whisper translate endpoint); otherwise the transcript is
+    returned as the translation with translation_stub=True.
+    """
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    deepgram_key = os.environ.get("DEEPGRAM_API_KEY")
+
+    if openai_key:
+        import httpx
+
+        headers = {"Authorization": f"Bearer {openai_key}"}
+        async with httpx.AsyncClient(timeout=120) as client:
+            transcribe_res = await client.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers=headers,
+                files={"file": (filename, content)},
+                data={"model": "whisper-1", **({"language": language} if language else {})},
+            )
+            transcribe_res.raise_for_status()
+            transcript = transcribe_res.json().get("text", "")
+            translation = transcript
+            if language and language.lower() not in ("en", "english"):
+                translate_res = await client.post(
+                    "https://api.openai.com/v1/audio/translations",
+                    headers=headers,
+                    files={"file": (filename, content)},
+                    data={"model": "whisper-1"},
+                )
+                translate_res.raise_for_status()
+                translation = translate_res.json().get("text", transcript)
+        return {
+            "transcript": transcript,
+            "translation": translation,
+            "language": language or "auto",
+            "provider": "openai-whisper",
+            "stub": False,
+        }
+
+    if deepgram_key:
+        import httpx
+
+        params = {"model": "nova-2", "smart_format": "true"}
+        if language:
+            params["language"] = language
+        async with httpx.AsyncClient(timeout=120) as client:
+            res = await client.post(
+                "https://api.deepgram.com/v1/listen",
+                params=params,
+                headers={
+                    "Authorization": f"Token {deepgram_key}",
+                    "Content-Type": "application/octet-stream",
+                },
+                content=content,
+            )
+            res.raise_for_status()
+            alt = (
+                res.json()
+                .get("results", {})
+                .get("channels", [{}])[0]
+                .get("alternatives", [{}])[0]
+            )
+            transcript = alt.get("transcript", "")
+        return {
+            "transcript": transcript,
+            "translation": transcript,
+            "language": language or "auto",
+            "provider": "deepgram",
+            "stub": False,
+            "translation_stub": bool(language and language.lower() not in ("en", "english")),
+        }
+
+    # No provider configured: clearly-marked stub so the pipeline shape is
+    # testable end-to-end before Mario supplies a speech-to-text key.
+    return {
+        "transcript": "[STUB TRANSCRIPT — set OPENAI_API_KEY or DEEPGRAM_API_KEY for real transcription]",
+        "translation": "[STUB TRANSLATION — set OPENAI_API_KEY or DEEPGRAM_API_KEY for real translation]",
+        "language": language or "auto",
+        "provider": "stub",
+        "stub": True,
+    }
+
+
+# --------------------------------------------------------------------------
+# API models
+# --------------------------------------------------------------------------
+
+class StatusUpdate(BaseModel):
+    status: str = Field(..., description="One of: new, reviewed, actioned, closed")
+
+
+class ProjectCreate(BaseModel):
+    project_name: str = Field(..., min_length=1)
+    project_code: Optional[str] = None
+    address: Optional[str] = None
+    client_name: Optional[str] = None
+    user_id: Optional[str] = Field(
+        default=None, description="Owner user id (UUID when using Supabase)"
+    )
+
+
+class SnagCreate(BaseModel):
+    project_id: str
+    description: str = Field(..., min_length=1)
+    plot_or_location: Optional[str] = None
+    trade_assigned: Optional[str] = None
+    severity: Optional[str] = None
+    media_url: Optional[str] = None
+    status: str = "open"
+
+
+def severity_from_confidence(confidence: float) -> str:
+    """Map classifier confidence to a snag severity."""
+    if confidence >= 0.8:
+        return "high"
+    if confidence >= 0.5:
+        return "medium"
+    return "low"
+
+
+# --------------------------------------------------------------------------
+# App factory
+# --------------------------------------------------------------------------
+
+def create_app(
+    db_path: Optional[str] = None,
+    upload_dir: Optional[str] = None,
+    api_key: Optional[str] = None,
+    store: Any = None,
+) -> FastAPI:
+    app = FastAPI(
+        title="SiteShield API",
+        description="Automated construction site diary: ingest, classify, diary rollups.",
+        version="1.0.0",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],  # tighten via reverse proxy / env in production
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    if store is None:
+        store = build_store(db_path)
+    file_storage = build_file_storage(upload_dir)
+    expected_key = api_key if api_key is not None else os.environ.get("SITESHIELD_API_KEY")
+    if not expected_key:
+        logger.warning(
+            "SITESHIELD_API_KEY not set — API running in DEV MODE with no auth. "
+            "Set the env var before deploying publicly."
+        )
+
+    def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+        if expected_key and x_api_key != expected_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+    # -- helpers -----------------------------------------------------------
+    def validate_project_id(project_id: str) -> None:
+        """Supabase projects.id is a uuid; reject anything else with a clear 422."""
+        if getattr(store, "requires_uuid_project_id", False):
+            try:
+                uuid.UUID(str(project_id))
+            except (ValueError, TypeError, AttributeError):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "project_id must be a UUID when using Supabase persistence "
+                        "(create the project first via POST /projects)"
+                    ),
+                )
+
+    def validate_user_uuid(user_id: Optional[str]) -> None:
+        if user_id is None:
+            return
+        try:
+            uuid.UUID(str(user_id))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(
+                status_code=422, detail="user_id must be a UUID when using Supabase persistence"
+            )
+
+    def make_record(
+        user_id: str,
+        project_id: str,
+        raw_text: str,
+        title: Optional[str],
+        source: Optional[str],
+        language: Optional[str] = None,
+        transcript: Optional[str] = None,
+        translation: Optional[str] = None,
+    ) -> dict[str, Any]:
+        result = classify(raw_text)
+        now = _now_iso()
+        record = {
+            "id": _new_id(),
+            "user_id": user_id,
+            "project_id": project_id,
+            "title": title,
+            "raw_text": raw_text,
+            "source": source,
+            "category": result["category"],
+            "confidence": result["confidence"],
+            "matched_keywords": result["matched_keywords"],
+            "status": "new",
+            "language": language,
+            "transcript": transcript,
+            "translation": translation,
+            "created_at": now,
+            "updated_at": now,
+        }
+        try:
+            stored = store.create_record(record)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        # daily_logs is the diary of record — keep it in step, best-effort.
+        try:
+            store.upsert_daily_log(record)
+        except Exception:  # never fail an ingest over the diary mirror
+            logger.exception("daily_logs upsert failed for record %s", record["id"])
+        stored["scores"] = result["scores"]
+        return stored
+
+    def maybe_create_snag(record: dict[str, Any], create_snag: bool) -> dict[str, Any]:
+        if create_snag and record.get("category") == "defect":
+            snag = store.create_snag(
+                {
+                    "id": _new_id(),
+                    "project_id": record["project_id"],
+                    "plot_or_location": record.get("title"),
+                    "trade_assigned": None,
+                    "description": record["raw_text"],
+                    "severity": severity_from_confidence(record.get("confidence", 0.0)),
+                    "media_url": None,
+                    "status": "open",
+                    "created_at": _now_iso(),
+                }
+            )
+            record["snag"] = snag
+        return record
+
+    async def attach_file(record: dict[str, Any], file: Optional[UploadFile]) -> dict[str, Any]:
+        if file is not None and file.filename:
+            attachment = await file_storage.save(file, record["id"])
+            store.create_attachment(attachment)
+            refreshed = store.get_record(record["id"])
+            if refreshed is not None:
+                refreshed["scores"] = record.get("scores", {})
+                return refreshed
+        return record
+
+    # -- endpoints ---------------------------------------------------------
+    @app.get("/", tags=["health"])
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "siteshield",
+            "version": "1.0.0",
+            "auth": "enabled" if expected_key else "dev-mode (no API key set)",
+            "persistence": "supabase" if isinstance(store, SupabaseStore) else "sqlite",
+        }
+
+    @app.post("/ingest", tags=["ingest"], dependencies=[Depends(require_api_key)])
+    async def ingest(
+        user_id: str = Form(...),
+        project_id: str = Form(...),
+        raw_text: str = Form(...),
+        title: Optional[str] = Form(default=None),
+        source: Optional[str] = Form(default=None),
+        file: Optional[UploadFile] = File(default=None),
+        create_snag: bool = Query(
+            default=False,
+            description="When true and the note classifies as a defect, also open a snag",
+        ),
+    ) -> dict[str, Any]:
+        """Ingest a site note as multipart/form-data and auto-classify it."""
+        validate_project_id(project_id)
+        if not raw_text.strip():
+            raise HTTPException(status_code=422, detail="raw_text must not be empty")
+        record = make_record(user_id, project_id, raw_text.strip(), title, source)
+        record = await attach_file(record, file)
+        return maybe_create_snag(record, create_snag)
+
+    @app.post("/ingest/voice", tags=["ingest"], dependencies=[Depends(require_api_key)])
+    async def ingest_voice(
+        user_id: str = Form(...),
+        project_id: str = Form(...),
+        language: Optional[str] = Form(default=None),
+        title: Optional[str] = Form(default=None),
+        source: Optional[str] = Form(default="voice-note"),
+        file: UploadFile = File(...),
+        create_snag: bool = Query(
+            default=False,
+            description="When true and the note classifies as a defect, also open a snag",
+        ),
+    ) -> dict[str, Any]:
+        """Ingest a voice note: transcribe, translate, classify, store.
+
+        With OPENAI_API_KEY or DEEPGRAM_API_KEY set this performs real
+        transcription (and English translation via Whisper). Without a key
+        it returns a clearly-marked stub transcript so the client flow can
+        be tested end-to-end.
+        """
+        validate_project_id(project_id)
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=422, detail="audio file is empty")
+        result = await transcribe_audio(content, file.filename or "voice-note.m4a", language)
+        text_for_record = result["translation"] or result["transcript"]
+        record = make_record(
+            user_id,
+            project_id,
+            text_for_record,
+            title,
+            source,
+            language=result.get("language"),
+            transcript=result.get("transcript"),
+            translation=result.get("translation"),
+        )
+        # Persist the audio itself as an attachment.
+        from io import BytesIO
+
+        class _ReplayUpload(UploadFile):  # minimal shim reusing save()
+            pass
+
+        replay = UploadFile(filename=file.filename, file=BytesIO(content))
+        record = await attach_file(record, replay)
+        record["voice"] = {
+            "provider": result.get("provider"),
+            "stub": result.get("stub", False),
+            "language": result.get("language"),
+        }
+        return maybe_create_snag(record, create_snag)
+
+    @app.get("/ingest", tags=["ingest"], dependencies=[Depends(require_api_key)])
+    def list_ingest(
+        project_id: Optional[str] = Query(default=None),
+        category: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+        user_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        if category and category not in CATEGORIES:
+            raise HTTPException(status_code=422, detail=f"category must be one of {CATEGORIES}")
+        if status and status not in STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of {STATUSES}")
+        records, total = store.list_records(
+            project_id=project_id, category=category, status=status,
+            user_id=user_id, limit=limit, offset=offset,
+        )
+        return {"items": records, "total": total, "limit": limit, "offset": offset}
+
+    @app.get("/ingest/{record_id}", tags=["ingest"], dependencies=[Depends(require_api_key)])
+    def get_ingest(record_id: str) -> dict[str, Any]:
+        record = store.get_record(record_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="record not found")
+        return record
+
+    @app.patch("/ingest/{record_id}", tags=["ingest"], dependencies=[Depends(require_api_key)])
+    def update_ingest(record_id: str, body: StatusUpdate) -> dict[str, Any]:
+        if body.status not in STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of {STATUSES}")
+        record = store.update_status(record_id, body.status)
+        if record is None:
+            raise HTTPException(status_code=404, detail="record not found")
+        return record
+
+    @app.get(
+        "/projects/{project_id}/diary",
+        tags=["diary"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def diary_rollup(
+        project_id: str,
+        date: Optional[str] = Query(
+            default=None, description="YYYY-MM-DD; defaults to today (UTC)"
+        ),
+    ) -> dict[str, Any]:
+        """Daily site-diary rollup: the day's entries grouped by category."""
+        validate_project_id(project_id)
+        day = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="date must be YYYY-MM-DD")
+        records, total = store.list_records(
+            project_id=project_id, date=day, limit=500, offset=0
+        )
+        by_category: dict[str, list[dict[str, Any]]] = {c: [] for c in CATEGORIES}
+        for record in records:
+            by_category.setdefault(record["category"], []).append(record)
+        counts = Counter(r["category"] for r in records)
+        status_counts = Counter(r["status"] for r in records)
+        return {
+            "project_id": project_id,
+            "date": day,
+            "total_entries": total,
+            "counts_by_category": {c: counts.get(c, 0) for c in CATEGORIES},
+            "counts_by_status": {s: status_counts.get(s, 0) for s in STATUSES},
+            "entries_by_category": by_category,
+        }
+
+    # -- projects & snags ----------------------------------------------------
+    @app.get("/projects", tags=["projects"], dependencies=[Depends(require_api_key)])
+    def list_projects() -> dict[str, Any]:
+        projects = store.list_projects()
+        return {"items": projects, "total": len(projects)}
+
+    @app.post(
+        "/projects",
+        tags=["projects"],
+        status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    def create_project(body: ProjectCreate) -> dict[str, Any]:
+        if getattr(store, "requires_uuid_project_id", False):
+            if not body.user_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="user_id (UUID) is required when using Supabase persistence",
+                )
+            validate_user_uuid(body.user_id)
+        project = {
+            "id": _new_id(),
+            "user_id": body.user_id or _new_id(),
+            "project_name": body.project_name,
+            "project_code": body.project_code,
+            "address": body.address,
+            "client_name": body.client_name,
+            "created_at": _now_iso(),
+        }
+        return store.create_project(project)
+
+    @app.get(
+        "/projects/{project_id}/snags",
+        tags=["snags"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def list_project_snags(project_id: str) -> dict[str, Any]:
+        validate_project_id(project_id)
+        snags = store.list_snags(project_id)
+        return {"items": snags, "total": len(snags)}
+
+    @app.post(
+        "/snags", tags=["snags"], status_code=201, dependencies=[Depends(require_api_key)]
+    )
+    def create_snag(body: SnagCreate) -> dict[str, Any]:
+        validate_project_id(body.project_id)
+        snag = {
+            "id": _new_id(),
+            "project_id": body.project_id,
+            "plot_or_location": body.plot_or_location,
+            "trade_assigned": body.trade_assigned,
+            "description": body.description,
+            "severity": body.severity,
+            "media_url": body.media_url,
+            "status": body.status or "open",
+            "created_at": _now_iso(),
+        }
+        try:
+            return store.create_snag(snag)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> Any:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "internal server error", "path": request.url.path},
+        )
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8080"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
