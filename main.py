@@ -103,6 +103,69 @@ SNAG_STATUSES = ("open", "in_progress", "ready_for_inspection", "closed", "rejec
 SNAG_SEVERITIES = ("critical", "high", "medium", "low", "cosmetic")
 VARIATION_STATUSES = ("draft", "submitted", "agreed", "rejected")
 
+# Supabase schema stores capitalised labels (CHECK constraints); the API
+# speaks lowercase workflow values. Translate at the store boundary.
+SNAG_STATUS_TO_DB = {
+    "open": "Open",
+    "in_progress": "In Progress",
+    "ready_for_inspection": "Ready for Inspection",
+    "closed": "Closed",
+    "rejected": "Rejected",
+}
+SNAG_STATUS_FROM_DB = {v: k for k, v in SNAG_STATUS_TO_DB.items()}
+SNAG_STATUS_FROM_DB["Resolved"] = "closed"  # legacy label
+SNAG_SEVERITY_TO_DB = {
+    "critical": "Critical",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "cosmetic": "Cosmetic",
+}
+SNAG_SEVERITY_FROM_DB = {v: k for k, v in SNAG_SEVERITY_TO_DB.items()}
+VARIATION_STATUS_TO_DB = {
+    "draft": "Draft",
+    "submitted": "Submitted",
+    "agreed": "Approved",
+    "rejected": "Rejected",
+}
+VARIATION_STATUS_FROM_DB = {v: k for k, v in VARIATION_STATUS_TO_DB.items()}
+
+
+def _snag_to_db(snag: dict[str, Any]) -> dict[str, Any]:
+    row = dict(snag)
+    if row.get("status") in SNAG_STATUS_TO_DB:
+        row["status"] = SNAG_STATUS_TO_DB[row["status"]]
+    if row.get("severity") in SNAG_SEVERITY_TO_DB:
+        row["severity"] = SNAG_SEVERITY_TO_DB[row["severity"]]
+    return row
+
+
+def _snag_from_db(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not row:
+        return row
+    out = dict(row)
+    if out.get("status") in SNAG_STATUS_FROM_DB:
+        out["status"] = SNAG_STATUS_FROM_DB[out["status"]]
+    if out.get("severity") in SNAG_SEVERITY_FROM_DB:
+        out["severity"] = SNAG_SEVERITY_FROM_DB[out["severity"]]
+    return out
+
+
+def _variation_to_db(variation: dict[str, Any]) -> dict[str, Any]:
+    row = dict(variation)
+    if row.get("status") in VARIATION_STATUS_TO_DB:
+        row["status"] = VARIATION_STATUS_TO_DB[row["status"]]
+    return row
+
+
+def _variation_from_db(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not row:
+        return row
+    out = dict(row)
+    if out.get("status") in VARIATION_STATUS_FROM_DB:
+        out["status"] = VARIATION_STATUS_FROM_DB[out["status"]]
+    return out
+
 MAX_RAW_TEXT_CHARS = 10_000
 MAX_TITLE_CHARS = 200
 MAX_SOURCE_CHARS = 100
@@ -918,7 +981,7 @@ class SupabaseStore:
         ).execute()
 
     def create_snag(self, snag: dict[str, Any]) -> dict[str, Any]:
-        row = {
+        row = _snag_to_db({
             "id": snag["id"],
             "project_id": snag["project_id"],
             "plot_or_location": snag.get("plot_or_location"),
@@ -927,9 +990,9 @@ class SupabaseStore:
             "severity": snag.get("severity"),
             "media_url": snag.get("media_url"),
             "status": snag.get("status", "open"),
-        }
+        })
         res = self.client.table("snags").insert(row).execute()
-        return res.data[0] if res.data else row
+        return _snag_from_db(res.data[0]) if res.data else snag
 
     def list_snags(
         self,
@@ -945,28 +1008,28 @@ class SupabaseStore:
             .eq("project_id", project_id)
         )
         if status:
-            query = query.eq("status", status)
+            query = query.eq("status", SNAG_STATUS_TO_DB.get(status, status))
         if trade_assigned:
             query = query.eq("trade_assigned", trade_assigned)
         if severity:
-            query = query.eq("severity", severity)
+            query = query.eq("severity", SNAG_SEVERITY_TO_DB.get(severity, severity))
         res = (
             query.order("created_at", desc=True)
             .range(offset, offset + limit - 1)
             .execute()
         )
-        return list(res.data or []), int(res.count or 0)
+        return [_snag_from_db(r) for r in (res.data or [])], int(res.count or 0)
 
     def get_snag(self, snag_id: str) -> Optional[dict[str, Any]]:
         res = (
             self.client.table("snags").select("*").eq("id", snag_id).limit(1).execute()
         )
-        return res.data[0] if res.data else None
+        return _snag_from_db(res.data[0]) if res.data else None
 
     def update_snag(self, snag_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
         allowed = {"plot_or_location", "trade_assigned", "description",
                    "severity", "media_url", "status"}
-        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates = _snag_to_db({k: v for k, v in fields.items() if k in allowed})
         if not updates:
             return self.get_snag(snag_id)
         res = (
@@ -978,7 +1041,7 @@ class SupabaseStore:
 
     # -- variations (table pre-exists in Mario's schema) ---------------------
     def create_variation(self, variation: dict[str, Any]) -> dict[str, Any]:
-        row = {
+        row = _variation_to_db({
             "id": variation["id"],
             "project_id": variation["project_id"],
             "title": variation["title"],
@@ -987,23 +1050,23 @@ class SupabaseStore:
             "cost_impact_flag": bool(variation.get("cost_impact_flag")),
             "estimated_cost": variation.get("estimated_cost"),
             "status": variation.get("status", "draft"),
-        }
+        })
         res = self.client.table("variations").insert(row).execute()
-        return res.data[0] if res.data else row
+        return _variation_from_db(res.data[0]) if res.data else variation
 
     def get_variation(self, variation_id: str) -> Optional[dict[str, Any]]:
         res = (
             self.client.table("variations").select("*")
             .eq("id", variation_id).limit(1).execute()
         )
-        return res.data[0] if res.data else None
+        return _variation_from_db(res.data[0]) if res.data else None
 
     def update_variation(
         self, variation_id: str, fields: dict[str, Any]
     ) -> Optional[dict[str, Any]]:
         allowed = {"title", "description", "delay_hours", "cost_impact_flag",
                    "estimated_cost", "status"}
-        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates = _variation_to_db({k: v for k, v in fields.items() if k in allowed})
         if not updates:
             return self.get_variation(variation_id)
         res = (
@@ -1026,13 +1089,13 @@ class SupabaseStore:
             .eq("project_id", project_id)
         )
         if status:
-            query = query.eq("status", status)
+            query = query.eq("status", VARIATION_STATUS_TO_DB.get(status, status))
         res = (
             query.order("created_at", desc=True)
             .range(offset, offset + limit - 1)
             .execute()
         )
-        return list(res.data or []), int(res.count or 0)
+        return [_variation_from_db(r) for r in (res.data or [])], int(res.count or 0)
 
 
 def build_store(db_path: Optional[str] = None) -> Any:
