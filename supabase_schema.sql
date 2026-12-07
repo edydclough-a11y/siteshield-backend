@@ -106,3 +106,17 @@ alter table public.attachments  enable row level security;
 insert into storage.buckets (id, name, public)
 values ('site-attachments', 'site-attachments', false)
 on conflict (id) do nothing;
+
+-- ---------------------------------------------------------------------------
+-- v1.1 additions (2026-12-07): snag workflow, variations, search support.
+-- Safe to run on the live project: indexes only, no column changes.
+-- The variations table already exists in Mario's schema; the backend now
+-- exposes it via /variations. Snag workflow statuses used by the API:
+-- open, in_progress, ready_for_inspection, closed, rejected.
+-- ---------------------------------------------------------------------------
+create index if not exists idx_snags_project_status on public.snags (project_id, status);
+create index if not exists idx_variations_project_status on public.variations (project_id, status);
+create index if not exists idx_site_records_project_created on public.site_records (project_id, created_at desc);
+-- Optional: faster ?q= free-text search (requires the pg_trgm extension).
+-- create extension if not exists pg_trgm;
+-- create index if not exists idx_site_records_text_trgm on public.site_records using gin (raw_text gin_trgm_ops);

@@ -63,9 +63,11 @@ curl -X POST http://localhost:8080/ingest/voice \
   -F "file=@note.m4a"
 ```
 
-Run the test suite (27 tests: classification cases from the original
+Run the test suite (38 tests: classification cases from the original
 session, CRUD, diary rollup, voice stub, auth, projects/snags,
-daily-log mirror, Supabase-mode UUID validation):
+daily-log mirror, Supabase-mode UUID validation, plus v1.1 snag
+workflow/photos, variations, diary export, project summary, search,
+upload guards and request IDs):
 
 ```bash
 pip install pytest httpx
@@ -83,10 +85,25 @@ pytest -q
 | `/ingest/{id}` | GET | One record with attachments |
 | `/ingest/{id}` | PATCH | Update `status`: `new → reviewed → actioned → closed` |
 | `/projects/{project_id}/diary?date=YYYY-MM-DD` | GET | Daily diary rollup grouped by category |
+| `/projects/{project_id}/diary/export?from=&to=&format=md\|csv` | GET | Diary evidence pack for a date range (Markdown or CSV download) |
+| `/projects/{project_id}/summary?from=&to=` | GET | Weekly-report numbers: diary activity, snag position, variation exposure (default last 7 days) |
 | `/projects` | GET | List projects |
 | `/projects` | POST | Create a project (`project_name`, `project_code`, `address`, `client_name`, `user_id`) |
-| `/projects/{project_id}/snags` | GET | Snags for a project |
+| `/projects/{project_id}/snags` | GET | Snags for a project. Filters: `status`, `trade_assigned`, `severity`; paging |
 | `/snags` | POST | Create a snag |
+| `/snags/{id}` | GET / PATCH | One snag; PATCH moves the workflow `open → in_progress → ready_for_inspection → closed` (or `rejected`), reassigns trade/severity |
+| `/snags/{id}/photos` | POST | Attach a photo to a snag (multipart); stored path becomes `media_url` |
+| `/variations` | POST | Record a variation/daywork (`title`, `delay_hours`, `estimated_cost`, `cost_impact_flag`) |
+| `/projects/{project_id}/variations` | GET | Variations with estimated-cost and delay-hour totals |
+| `/variations/{id}` | PATCH | Variation lifecycle: `draft → submitted → agreed` (or `rejected`) |
+
+`GET /ingest` also takes `q=` for free-text search over note text and
+titles, and list responses carry `has_more` / `next_offset` for paging.
+Uploads are capped (`SITESHIELD_MAX_UPLOAD_MB`, default 25 MB → HTTP 413)
+and limited to evidence types (photos, PDF, audio → HTTP 415 otherwise);
+note text is capped at 10,000 characters. Every response carries an
+`X-Request-ID` header for support tracing, and CORS origins can be
+locked down with `SITESHIELD_CORS_ORIGINS` (comma-separated).
 
 `/ingest` and `/ingest/voice` also accept `?create_snag=true`: when the
 note classifies as a **defect**, a snag is opened automatically

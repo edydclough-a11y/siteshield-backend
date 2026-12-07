@@ -394,3 +394,216 @@ def test_supabase_mode_project_requires_uuid_user(supabase_mode_client):
     )
     assert bad.status_code == 422
     assert "UUID" in bad.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# v1.1 — snag workflow, photos, variations, export, summary, search, guards
+# ---------------------------------------------------------------------------
+
+def _make_snag(client, **overrides):
+    body = {
+        "project_id": "proj_heathfield",
+        "description": "Crack in east wall near window 3",
+        "plot_or_location": "Plot 4, east elevation",
+        "trade_assigned": "brickwork",
+        "severity": "high",
+    }
+    body.update(overrides)
+    res = client.post("/snags", json=body)
+    assert res.status_code == 201
+    return res.json()
+
+
+def test_snag_workflow_transitions(client):
+    snag = _make_snag(client)
+    assert snag["status"] == "open"
+    for status in ("in_progress", "ready_for_inspection", "closed"):
+        res = client.patch(f"/snags/{snag['id']}", json={"status": status})
+        assert res.status_code == 200
+        assert res.json()["status"] == status
+    got = client.get(f"/snags/{snag['id']}")
+    assert got.status_code == 200
+    assert got.json()["status"] == "closed"
+
+
+def test_snag_update_validation_and_404(client):
+    snag = _make_snag(client)
+    bad = client.patch(f"/snags/{snag['id']}", json={"status": "banana"})
+    assert bad.status_code == 422
+    bad_sev = client.patch(f"/snags/{snag['id']}", json={"severity": "spicy"})
+    assert bad_sev.status_code == 422
+    empty = client.patch(f"/snags/{snag['id']}", json={})
+    assert empty.status_code == 422
+    missing = client.patch("/snags/does-not-exist", json={"status": "closed"})
+    assert missing.status_code == 404
+    bad_create = client.post(
+        "/snags",
+        json={"project_id": "p", "description": "x", "severity": "spicy"},
+    )
+    assert bad_create.status_code == 422
+
+
+def test_snag_photo_upload(client):
+    snag = _make_snag(client)
+    files = {"file": ("after.jpg", b"\xff\xd8\xff fixed", "image/jpeg")}
+    res = client.post(f"/snags/{snag['id']}/photos", files=files)
+    assert res.status_code == 201
+    body = res.json()
+    assert body["photo"]["filename"] == "after.jpg"
+    assert body["snag"]["media_url"] == body["photo"]["storage_path"]
+    missing = client.post("/snags/nope/photos", files=files)
+    assert missing.status_code == 404
+
+
+def test_snag_list_filters(client):
+    _make_snag(client)
+    _make_snag(client, trade_assigned="joinery", severity="low",
+               description="Door scratched")
+    by_trade = client.get("/projects/proj_heathfield/snags?trade_assigned=joinery")
+    assert by_trade.json()["total"] == 1
+    by_sev = client.get("/projects/proj_heathfield/snags?severity=high")
+    assert by_sev.json()["total"] == 1
+    bad = client.get("/projects/proj_heathfield/snags?status=banana")
+    assert bad.status_code == 422
+
+
+def test_variation_lifecycle_and_totals(client):
+    res = client.post(
+        "/variations",
+        json={
+            "project_id": "proj_heathfield",
+            "title": "Extra drainage run, rear garden",
+            "description": "Instructed by architect on site walk",
+            "delay_hours": 6.5,
+            "cost_impact_flag": True,
+            "estimated_cost": 1450.00,
+        },
+    )
+    assert res.status_code == 201
+    variation = res.json()
+    assert variation["status"] == "draft"
+    assert variation["cost_impact_flag"] is True
+
+    moved = client.patch(
+        f"/variations/{variation['id']}", json={"status": "submitted"}
+    )
+    assert moved.status_code == 200
+    assert moved.json()["status"] == "submitted"
+
+    listing = client.get("/projects/proj_heathfield/variations")
+    assert listing.json()["total"] == 1
+    assert listing.json()["estimated_cost_total"] == 1450.00
+    assert listing.json()["delay_hours_total"] == 6.5
+
+    negative = client.post(
+        "/variations",
+        json={"project_id": "p", "title": "x", "estimated_cost": -5},
+    )
+    assert negative.status_code == 422
+    bad_status = client.patch(
+        f"/variations/{variation['id']}", json={"status": "banana"}
+    )
+    assert bad_status.status_code == 422
+
+
+def test_search_and_pagination_fields(client):
+    ingest(client, "Crack in east wall near window 3", title="East wall")
+    ingest(client, "Brickwork completed on plot 4")
+    found = client.get("/ingest?q=crack")
+    assert found.json()["total"] == 1
+    assert found.json()["items"][0]["title"] == "East wall"
+    assert found.json()["has_more"] is False
+    page = client.get("/ingest?limit=1")
+    assert page.json()["has_more"] is True
+    assert page.json()["next_offset"] == 1
+
+
+def test_diary_export_markdown_and_csv(client):
+    ingest(client, "Crack in east wall near window 3", title="East wall")
+    ingest(client, "Heavy rain, drainage blocked, work delayed")
+    _make_snag(client)
+    today = client.get("/projects/proj_heathfield/diary").json()["date"]
+
+    md = client.get(
+        f"/projects/proj_heathfield/diary/export?from={today}&to={today}&format=md"
+    )
+    assert md.status_code == 200
+    assert "Site diary evidence pack" in md.text
+    assert "Crack in east wall" in md.text
+    assert "Snags raised in period" in md.text
+    assert "attachment" in md.headers["content-disposition"]
+
+    csv_res = client.get(
+        f"/projects/proj_heathfield/diary/export?from={today}&to={today}&format=csv"
+    )
+    assert csv_res.status_code == 200
+    lines = csv_res.text.strip().splitlines()
+    assert lines[0].startswith("date,time_utc,category")
+    assert len(lines) == 3  # header + 2 entries
+
+    bad_range = client.get(
+        "/projects/proj_heathfield/diary/export?from=2026-12-10&to=2026-12-01"
+    )
+    assert bad_range.status_code == 422
+    bad_format = client.get(
+        f"/projects/proj_heathfield/diary/export?from={today}&to={today}&format=pdf"
+    )
+    assert bad_format.status_code == 422
+
+
+def test_project_summary(client):
+    ingest(client, "Scaffold not secured, fall hazard")
+    ingest(client, "Work delayed by late delivery")
+    snag = _make_snag(client)
+    client.patch(f"/snags/{snag['id']}", json={"status": "closed"})
+    _make_snag(client, severity="low", trade_assigned="joinery")
+    client.post(
+        "/variations",
+        json={"project_id": "proj_heathfield", "title": "Extra run",
+              "delay_hours": 4, "estimated_cost": 900, "cost_impact_flag": True},
+    )
+    res = client.get("/projects/proj_heathfield/summary")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["diary"]["entries"] == 2
+    assert body["diary"]["safety_entries"] == 1
+    assert body["diary"]["delay_mentions"] == 1
+    assert body["snags"]["total"] == 2
+    assert body["snags"]["open"] == 1
+    assert body["snags"]["closed"] == 1
+    assert body["snags"]["open_by_severity"]["low"] == 1
+    assert body["snags"]["open_by_trade"]["joinery"] == 1
+    assert body["variations"]["estimated_cost_total"] == 900
+    assert body["variations"]["delay_hours_total"] == 4
+
+
+def test_upload_guards(client):
+    # Wrong content type -> 415
+    files = {"file": ("evil.exe", b"MZ fake", "application/x-msdownload")}
+    res = client.post(
+        "/ingest",
+        data={"user_id": "u", "project_id": "p", "raw_text": "Crack in wall"},
+        files=files,
+    )
+    assert res.status_code == 415
+    # Oversized note text -> 422
+    long_text = ingest(client, "x" * 10_001)
+    assert long_text.status_code == 422
+
+
+def test_upload_too_large(client, monkeypatch):
+    monkeypatch.setenv("SITESHIELD_MAX_UPLOAD_MB", "0.000001")
+    files = {"file": ("big.jpg", b"x" * 5000, "image/jpeg")}
+    res = client.post(
+        "/ingest",
+        data={"user_id": "u", "project_id": "p", "raw_text": "Crack in wall"},
+        files=files,
+    )
+    assert res.status_code == 413
+
+
+def test_request_id_header(client):
+    res = client.get("/")
+    assert res.headers.get("x-request-id")
+    echoed = client.get("/", headers={"X-Request-ID": "trace-me-123"})
+    assert echoed.headers["x-request-id"] == "trace-me-123"

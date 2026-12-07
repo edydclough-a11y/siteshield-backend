@@ -16,12 +16,28 @@ Contract (from Mario's original Perplexity session, 2 Oct 2026):
   GET  /projects        list projects
   POST /projects        create a project (project_name, project_code,
                         address, client_name, user_id)
-  GET  /projects/{project_id}/snags   snags for a project
+  GET  /projects/{project_id}/snags   snags for a project (filters + paging)
   POST /snags           create a snag (ingest also accepts
                         ?create_snag=true to open one for defect notes)
+  GET  /snags/{id}      fetch one snag
+  PATCH /snags/{id}     snag workflow: open -> in_progress ->
+                        ready_for_inspection -> closed (or rejected)
+  POST /snags/{id}/photos   attach a photo to a snag (multipart)
+  POST /variations      record a variation/daywork (delay hours, est. cost)
+  GET  /projects/{project_id}/variations   variations + cost/delay totals
+  PATCH /variations/{id}   variation lifecycle: draft/submitted/agreed/rejected
+  GET  /projects/{project_id}/diary/export?from=&to=&format=md|csv
+                        diary evidence pack for a date range
+  GET  /projects/{project_id}/summary?from=&to=   weekly-report numbers
   POST /ingest/voice    audio upload -> transcript/translation -> record
   GET  /                health check
   /docs                 Swagger UI
+
+v1.1 hardening: free-text search (?q=) on GET /ingest, has_more/next_offset
+pagination fields, upload size cap (SITESHIELD_MAX_UPLOAD_MB, default 25 MB,
+413) and evidence-only content types (415), note/title length caps,
+enum validation on snag/variation fields, X-Request-ID on every response,
+CORS origins via SITESHIELD_CORS_ORIGINS.
 
 Persistence:
   - Supabase (Postgres via supabase-py) when SUPABASE_URL and SUPABASE_KEY
@@ -83,6 +99,54 @@ DEFAULT_UPLOAD_DIR = str(BASE_DIR / "uploads")
 
 CATEGORIES = ("safety", "defect", "quality", "progress", "environmental", "general")
 STATUSES = ("new", "reviewed", "actioned", "closed")
+SNAG_STATUSES = ("open", "in_progress", "ready_for_inspection", "closed", "rejected")
+SNAG_SEVERITIES = ("critical", "high", "medium", "low", "cosmetic")
+VARIATION_STATUSES = ("draft", "submitted", "agreed", "rejected")
+
+MAX_RAW_TEXT_CHARS = 10_000
+MAX_TITLE_CHARS = 200
+MAX_SOURCE_CHARS = 100
+DEFAULT_MAX_UPLOAD_MB = 25
+
+# Attachment content types accepted on ingest / snag photos. Site evidence
+# is photos, PDFs (tickets, RAMS) and audio; anything else is rejected so
+# the evidence store cannot be used as a general file dump.
+ALLOWED_UPLOAD_PREFIXES = ("image/", "audio/")
+ALLOWED_UPLOAD_TYPES = {
+    "application/pdf",
+    "text/plain",
+    "application/octet-stream",  # some Android recorders/cameras send this
+}
+
+
+class UploadTooLargeError(ValueError):
+    """Raised when an upload exceeds SITESHIELD_MAX_UPLOAD_MB."""
+
+
+class UnsupportedUploadTypeError(ValueError):
+    """Raised when an upload's content type is not site evidence."""
+
+
+def max_upload_bytes() -> int:
+    try:
+        mb = float(os.environ.get("SITESHIELD_MAX_UPLOAD_MB", DEFAULT_MAX_UPLOAD_MB))
+    except ValueError:
+        mb = DEFAULT_MAX_UPLOAD_MB
+    return int(mb * 1024 * 1024)
+
+
+def check_upload(content: bytes, content_type: Optional[str]) -> None:
+    if len(content) > max_upload_bytes():
+        raise UploadTooLargeError(
+            f"file exceeds the {max_upload_bytes() // (1024 * 1024)} MB upload limit"
+        )
+    ctype = (content_type or "").lower()
+    if ctype and not (
+        ctype.startswith(ALLOWED_UPLOAD_PREFIXES) or ctype in ALLOWED_UPLOAD_TYPES
+    ):
+        raise UnsupportedUploadTypeError(
+            f"unsupported file type {ctype!r} — upload a photo, PDF or audio file"
+        )
 
 # --------------------------------------------------------------------------
 # Classification engine
@@ -299,11 +363,29 @@ class SQLiteStore:
                     severity TEXT,
                     media_url TEXT,
                     status TEXT NOT NULL DEFAULT 'open',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_snags_project ON snags(project_id);
+                CREATE TABLE IF NOT EXISTS variations (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    delay_hours REAL,
+                    cost_impact_flag INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost REAL,
+                    status TEXT NOT NULL DEFAULT 'draft',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_variations_project ON variations(project_id);
                 """
             )
+            # Migrations for databases created before v1.1.
+            snag_cols = {row[1] for row in conn.execute("PRAGMA table_info(snags)")}
+            if "updated_at" not in snag_cols:
+                conn.execute("ALTER TABLE snags ADD COLUMN updated_at TEXT")
             # Align the projects table with Mario's Supabase schema.
             cols = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
             for col in ("user_id", "project_name", "project_code", "address", "client_name"):
@@ -355,6 +437,9 @@ class SQLiteStore:
         status: Optional[str] = None,
         user_id: Optional[str] = None,
         date: Optional[str] = None,
+        q: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -375,6 +460,18 @@ class SQLiteStore:
         if date:
             clauses.append("substr(created_at, 1, 10) = ?")
             params.append(date)
+        if date_from:
+            clauses.append("substr(created_at, 1, 10) >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("substr(created_at, 1, 10) <= ?")
+            params.append(date_to)
+        if q:
+            clauses.append(
+                "(lower(raw_text) LIKE ? OR lower(coalesce(title, '')) LIKE ?)"
+            )
+            needle = f"%{q.lower()}%"
+            params.extend([needle, needle])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             total = conn.execute(
@@ -508,13 +605,14 @@ class SQLiteStore:
             conn.execute(
                 """INSERT INTO snags
                    (id, project_id, plot_or_location, trade_assigned, description,
-                    severity, media_url, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    severity, media_url, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     snag["id"], snag["project_id"], snag.get("plot_or_location"),
                     snag.get("trade_assigned"), snag.get("description"),
                     snag.get("severity"), snag.get("media_url"),
                     snag.get("status", "open"), snag["created_at"],
+                    snag.get("updated_at") or snag["created_at"],
                 ),
             )
             row = conn.execute(
@@ -522,13 +620,137 @@ class SQLiteStore:
             ).fetchone()
             return dict(row)
 
-    def list_snags(self, project_id: str) -> list[dict[str, Any]]:
+    def get_snag(self, snag_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM snags WHERE id = ?", (snag_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_snag(self, snag_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        allowed = {"plot_or_location", "trade_assigned", "description",
+                   "severity", "media_url", "status"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_snag(snag_id)
+        assignments = ", ".join(f"{k} = ?" for k in updates)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE snags SET {assignments}, updated_at = ? WHERE id = ?",
+                [*updates.values(), _now_iso(), snag_id],
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_snag(snag_id)
+
+    def list_snags(
+        self,
+        project_id: str,
+        status: Optional[str] = None,
+        trade_assigned: Optional[str] = None,
+        severity: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if trade_assigned:
+            clauses.append("trade_assigned = ?")
+            params.append(trade_assigned)
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity)
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM snags {where}", params
+            ).fetchone()["n"]
             rows = conn.execute(
-                "SELECT * FROM snags WHERE project_id = ? ORDER BY created_at DESC",
-                (project_id,),
+                f"SELECT * FROM snags {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [dict(row) for row in rows], int(total)
+
+    # -- variations ---------------------------------------------------------
+    def create_variation(self, variation: dict[str, Any]) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO variations
+                   (id, project_id, title, description, delay_hours,
+                    cost_impact_flag, estimated_cost, status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    variation["id"], variation["project_id"], variation["title"],
+                    variation.get("description"), variation.get("delay_hours"),
+                    1 if variation.get("cost_impact_flag") else 0,
+                    variation.get("estimated_cost"),
+                    variation.get("status", "draft"), variation["created_at"],
+                    variation.get("updated_at") or variation["created_at"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM variations WHERE id = ?", (variation["id"],)
+            ).fetchone()
+            return self._row_to_variation(row)
+
+    def get_variation(self, variation_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM variations WHERE id = ?", (variation_id,)
+            ).fetchone()
+            return self._row_to_variation(row) if row else None
+
+    def update_variation(
+        self, variation_id: str, fields: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        allowed = {"title", "description", "delay_hours", "cost_impact_flag",
+                   "estimated_cost", "status"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if "cost_impact_flag" in updates:
+            updates["cost_impact_flag"] = 1 if updates["cost_impact_flag"] else 0
+        if not updates:
+            return self.get_variation(variation_id)
+        assignments = ", ".join(f"{k} = ?" for k in updates)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE variations SET {assignments}, updated_at = ? WHERE id = ?",
+                [*updates.values(), _now_iso(), variation_id],
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_variation(variation_id)
+
+    def list_variations(
+        self,
+        project_id: str,
+        status: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM variations {where}", params
+            ).fetchone()["n"]
+            rows = conn.execute(
+                f"SELECT * FROM variations {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            return [self._row_to_variation(row) for row in rows], int(total)
+
+    @staticmethod
+    def _row_to_variation(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        data["cost_impact_flag"] = bool(data.get("cost_impact_flag"))
+        return data
 
 
 class ProjectNotFoundError(ValueError):
@@ -585,6 +807,9 @@ class SupabaseStore:
         status: Optional[str] = None,
         user_id: Optional[str] = None,
         date: Optional[str] = None,
+        q: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -603,6 +828,13 @@ class SupabaseStore:
             query = query.gte("created_at", f"{date}T00:00:00Z").lt(
                 "created_at", f"{date}T23:59:59.999Z"
             )
+        if date_from:
+            query = query.gte("created_at", f"{date_from}T00:00:00Z")
+        if date_to:
+            query = query.lt("created_at", f"{date_to}T23:59:59.999Z")
+        if q:
+            safe = q.replace("%", "").replace(",", " ")
+            query = query.or_(f"raw_text.ilike.%{safe}%,title.ilike.%{safe}%")
         res = (
             query.order("created_at", desc=True)
             .range(offset, offset + limit - 1)
@@ -699,15 +931,108 @@ class SupabaseStore:
         res = self.client.table("snags").insert(row).execute()
         return res.data[0] if res.data else row
 
-    def list_snags(self, project_id: str) -> list[dict[str, Any]]:
-        res = (
-            self.client.table("snags")
-            .select("*")
+    def list_snags(
+        self,
+        project_id: str,
+        status: Optional[str] = None,
+        trade_assigned: Optional[str] = None,
+        severity: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        query = (
+            self.client.table("snags").select("*", count="exact")
             .eq("project_id", project_id)
-            .order("created_at", desc=True)
+        )
+        if status:
+            query = query.eq("status", status)
+        if trade_assigned:
+            query = query.eq("trade_assigned", trade_assigned)
+        if severity:
+            query = query.eq("severity", severity)
+        res = (
+            query.order("created_at", desc=True)
+            .range(offset, offset + limit - 1)
             .execute()
         )
-        return list(res.data or [])
+        return list(res.data or []), int(res.count or 0)
+
+    def get_snag(self, snag_id: str) -> Optional[dict[str, Any]]:
+        res = (
+            self.client.table("snags").select("*").eq("id", snag_id).limit(1).execute()
+        )
+        return res.data[0] if res.data else None
+
+    def update_snag(self, snag_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        allowed = {"plot_or_location", "trade_assigned", "description",
+                   "severity", "media_url", "status"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_snag(snag_id)
+        res = (
+            self.client.table("snags").update(updates).eq("id", snag_id).execute()
+        )
+        if not res.data:
+            return None
+        return self.get_snag(snag_id)
+
+    # -- variations (table pre-exists in Mario's schema) ---------------------
+    def create_variation(self, variation: dict[str, Any]) -> dict[str, Any]:
+        row = {
+            "id": variation["id"],
+            "project_id": variation["project_id"],
+            "title": variation["title"],
+            "description": variation.get("description"),
+            "delay_hours": variation.get("delay_hours"),
+            "cost_impact_flag": bool(variation.get("cost_impact_flag")),
+            "estimated_cost": variation.get("estimated_cost"),
+            "status": variation.get("status", "draft"),
+        }
+        res = self.client.table("variations").insert(row).execute()
+        return res.data[0] if res.data else row
+
+    def get_variation(self, variation_id: str) -> Optional[dict[str, Any]]:
+        res = (
+            self.client.table("variations").select("*")
+            .eq("id", variation_id).limit(1).execute()
+        )
+        return res.data[0] if res.data else None
+
+    def update_variation(
+        self, variation_id: str, fields: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        allowed = {"title", "description", "delay_hours", "cost_impact_flag",
+                   "estimated_cost", "status"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return self.get_variation(variation_id)
+        res = (
+            self.client.table("variations").update(updates)
+            .eq("id", variation_id).execute()
+        )
+        if not res.data:
+            return None
+        return self.get_variation(variation_id)
+
+    def list_variations(
+        self,
+        project_id: str,
+        status: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        query = (
+            self.client.table("variations").select("*", count="exact")
+            .eq("project_id", project_id)
+        )
+        if status:
+            query = query.eq("status", status)
+        res = (
+            query.order("created_at", desc=True)
+            .range(offset, offset + limit - 1)
+            .execute()
+        )
+        return list(res.data or []), int(res.count or 0)
 
 
 def build_store(db_path: Optional[str] = None) -> Any:
@@ -736,6 +1061,7 @@ class LocalFileStorage:
         stored_name = f"{record_id}_{_new_id()[:8]}_{safe_name}"
         destination = self.upload_dir / stored_name
         content = await upload.read()
+        check_upload(content, upload.content_type)
         destination.write_bytes(content)
         return {
             "id": _new_id(),
@@ -761,6 +1087,7 @@ class SupabaseFileStorage:
         safe_name = Path(upload.filename or "upload.bin").name
         stored_name = f"{record_id}/{_new_id()[:8]}_{safe_name}"
         content = await upload.read()
+        check_upload(content, upload.content_type)
         self.client.storage.from_(self.bucket).upload(
             stored_name, content, {"content-type": upload.content_type or "application/octet-stream"}
         )
@@ -885,10 +1212,10 @@ class StatusUpdate(BaseModel):
 
 
 class ProjectCreate(BaseModel):
-    project_name: str = Field(..., min_length=1)
-    project_code: Optional[str] = None
-    address: Optional[str] = None
-    client_name: Optional[str] = None
+    project_name: str = Field(..., min_length=1, max_length=200)
+    project_code: Optional[str] = Field(default=None, max_length=50)
+    address: Optional[str] = Field(default=None, max_length=300)
+    client_name: Optional[str] = Field(default=None, max_length=200)
     user_id: Optional[str] = Field(
         default=None, description="Owner user id (UUID when using Supabase)"
     )
@@ -896,12 +1223,58 @@ class ProjectCreate(BaseModel):
 
 class SnagCreate(BaseModel):
     project_id: str
-    description: str = Field(..., min_length=1)
-    plot_or_location: Optional[str] = None
-    trade_assigned: Optional[str] = None
-    severity: Optional[str] = None
+    description: str = Field(..., min_length=1, max_length=MAX_RAW_TEXT_CHARS)
+    plot_or_location: Optional[str] = Field(default=None, max_length=200)
+    trade_assigned: Optional[str] = Field(default=None, max_length=100)
+    severity: Optional[str] = Field(
+        default=None, description="One of: critical, high, medium, low, cosmetic"
+    )
     media_url: Optional[str] = None
-    status: str = "open"
+    status: str = Field(
+        default="open",
+        description="One of: open, in_progress, ready_for_inspection, closed, rejected",
+    )
+
+
+class SnagUpdate(BaseModel):
+    """Partial snag update — workflow moves, reassignment, photo attach."""
+
+    status: Optional[str] = Field(
+        default=None,
+        description="One of: open, in_progress, ready_for_inspection, closed, rejected",
+    )
+    plot_or_location: Optional[str] = Field(default=None, max_length=200)
+    trade_assigned: Optional[str] = Field(default=None, max_length=100)
+    description: Optional[str] = Field(default=None, min_length=1, max_length=MAX_RAW_TEXT_CHARS)
+    severity: Optional[str] = Field(
+        default=None, description="One of: critical, high, medium, low, cosmetic"
+    )
+    media_url: Optional[str] = None
+
+
+class VariationCreate(BaseModel):
+    """A variation / daywork record — the commercial evidence trail."""
+
+    project_id: str
+    title: str = Field(..., min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=MAX_RAW_TEXT_CHARS)
+    delay_hours: Optional[float] = Field(default=None, ge=0, le=100_000)
+    cost_impact_flag: bool = False
+    estimated_cost: Optional[float] = Field(default=None, ge=0, le=100_000_000)
+    status: str = Field(
+        default="draft", description="One of: draft, submitted, agreed, rejected"
+    )
+
+
+class VariationUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=MAX_RAW_TEXT_CHARS)
+    delay_hours: Optional[float] = Field(default=None, ge=0, le=100_000)
+    cost_impact_flag: Optional[bool] = None
+    estimated_cost: Optional[float] = Field(default=None, ge=0, le=100_000_000)
+    status: Optional[str] = Field(
+        default=None, description="One of: draft, submitted, agreed, rejected"
+    )
 
 
 def severity_from_confidence(confidence: float) -> str:
@@ -926,15 +1299,28 @@ def create_app(
     app = FastAPI(
         title="SiteShield API",
         description="Automated construction site diary: ingest, classify, diary rollups.",
-        version="1.0.0",
+        version="1.1.0",
     )
+    cors_origins = [
+        o.strip()
+        for o in os.environ.get("SITESHIELD_CORS_ORIGINS", "*").split(",")
+        if o.strip()
+    ] or ["*"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],  # tighten via reverse proxy / env in production
+        allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next: Any) -> Any:
+        """Echo/generate an X-Request-ID so support can trace a failed sync."""
+        request_id = request.headers.get("x-request-id") or _new_id()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
 
     if store is None:
         store = build_store(db_path)
@@ -1036,7 +1422,12 @@ def create_app(
 
     async def attach_file(record: dict[str, Any], file: Optional[UploadFile]) -> dict[str, Any]:
         if file is not None and file.filename:
-            attachment = await file_storage.save(file, record["id"])
+            try:
+                attachment = await file_storage.save(file, record["id"])
+            except UploadTooLargeError as exc:
+                raise HTTPException(status_code=413, detail=str(exc))
+            except UnsupportedUploadTypeError as exc:
+                raise HTTPException(status_code=415, detail=str(exc))
             store.create_attachment(attachment)
             refreshed = store.get_record(record["id"])
             if refreshed is not None:
@@ -1044,15 +1435,44 @@ def create_app(
                 return refreshed
         return record
 
+    def validate_note_text(raw_text: str, title: Optional[str], source: Optional[str]) -> None:
+        if not raw_text.strip():
+            raise HTTPException(status_code=422, detail="raw_text must not be empty")
+        if len(raw_text) > MAX_RAW_TEXT_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"raw_text exceeds {MAX_RAW_TEXT_CHARS} characters",
+            )
+        if title is not None and len(title) > MAX_TITLE_CHARS:
+            raise HTTPException(
+                status_code=422, detail=f"title exceeds {MAX_TITLE_CHARS} characters"
+            )
+        if source is not None and len(source) > MAX_SOURCE_CHARS:
+            raise HTTPException(
+                status_code=422, detail=f"source exceeds {MAX_SOURCE_CHARS} characters"
+            )
+
+    def validate_snag_fields(status: Optional[str], severity: Optional[str]) -> None:
+        if status is not None and status not in SNAG_STATUSES:
+            raise HTTPException(status_code=422, detail=f"status must be one of {SNAG_STATUSES}")
+        if severity is not None and severity not in SNAG_SEVERITIES:
+            raise HTTPException(
+                status_code=422, detail=f"severity must be one of {SNAG_SEVERITIES}"
+            )
+
     # -- endpoints ---------------------------------------------------------
     @app.get("/", tags=["health"])
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "service": "siteshield",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "auth": "enabled" if expected_key else "dev-mode (no API key set)",
             "persistence": "supabase" if isinstance(store, SupabaseStore) else "sqlite",
+            "features": [
+                "ingest", "voice", "snags", "snag-photos", "variations",
+                "diary-export", "project-summary", "search",
+            ],
         }
 
     @app.post("/ingest", tags=["ingest"], dependencies=[Depends(require_api_key)])
@@ -1070,8 +1490,7 @@ def create_app(
     ) -> dict[str, Any]:
         """Ingest a site note as multipart/form-data and auto-classify it."""
         validate_project_id(project_id)
-        if not raw_text.strip():
-            raise HTTPException(status_code=422, detail="raw_text must not be empty")
+        validate_note_text(raw_text, title, source)
         record = make_record(user_id, project_id, raw_text.strip(), title, source)
         record = await attach_file(record, file)
         return maybe_create_snag(record, create_snag)
@@ -1100,6 +1519,11 @@ def create_app(
         content = await file.read()
         if not content:
             raise HTTPException(status_code=422, detail="audio file is empty")
+        if len(content) > max_upload_bytes():
+            raise HTTPException(
+                status_code=413,
+                detail=f"audio exceeds the {max_upload_bytes() // (1024 * 1024)} MB upload limit",
+            )
         result = await transcribe_audio(content, file.filename or "voice-note.m4a", language)
         text_for_record = result["translation"] or result["transcript"]
         record = make_record(
@@ -1133,6 +1557,10 @@ def create_app(
         category: Optional[str] = Query(default=None),
         status: Optional[str] = Query(default=None),
         user_id: Optional[str] = Query(default=None),
+        q: Optional[str] = Query(
+            default=None, max_length=200,
+            description="Free-text search over note text and titles",
+        ),
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -1142,9 +1570,17 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"status must be one of {STATUSES}")
         records, total = store.list_records(
             project_id=project_id, category=category, status=status,
-            user_id=user_id, limit=limit, offset=offset,
+            user_id=user_id, q=q, limit=limit, offset=offset,
         )
-        return {"items": records, "total": total, "limit": limit, "offset": offset}
+        next_offset = offset + len(records)
+        return {
+            "items": records,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": next_offset < total,
+            "next_offset": next_offset if next_offset < total else None,
+        }
 
     @app.get("/ingest/{record_id}", tags=["ingest"], dependencies=[Depends(require_api_key)])
     def get_ingest(record_id: str) -> dict[str, Any]:
@@ -1233,16 +1669,34 @@ def create_app(
         tags=["snags"],
         dependencies=[Depends(require_api_key)],
     )
-    def list_project_snags(project_id: str) -> dict[str, Any]:
+    def list_project_snags(
+        project_id: str,
+        status: Optional[str] = Query(default=None),
+        trade_assigned: Optional[str] = Query(default=None),
+        severity: Optional[str] = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
         validate_project_id(project_id)
-        snags = store.list_snags(project_id)
-        return {"items": snags, "total": len(snags)}
+        validate_snag_fields(status, severity)
+        snags, total = store.list_snags(
+            project_id, status=status, trade_assigned=trade_assigned,
+            severity=severity, limit=limit, offset=offset,
+        )
+        next_offset = offset + len(snags)
+        return {
+            "items": snags, "total": total, "limit": limit, "offset": offset,
+            "has_more": next_offset < total,
+            "next_offset": next_offset if next_offset < total else None,
+        }
 
     @app.post(
         "/snags", tags=["snags"], status_code=201, dependencies=[Depends(require_api_key)]
     )
     def create_snag(body: SnagCreate) -> dict[str, Any]:
         validate_project_id(body.project_id)
+        validate_snag_fields(body.status, body.severity)
+        now = _now_iso()
         snag = {
             "id": _new_id(),
             "project_id": body.project_id,
@@ -1252,12 +1706,349 @@ def create_app(
             "severity": body.severity,
             "media_url": body.media_url,
             "status": body.status or "open",
-            "created_at": _now_iso(),
+            "created_at": now,
+            "updated_at": now,
         }
         try:
             return store.create_snag(snag)
         except ProjectNotFoundError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/snags/{snag_id}", tags=["snags"], dependencies=[Depends(require_api_key)])
+    def get_snag(snag_id: str) -> dict[str, Any]:
+        snag = store.get_snag(snag_id)
+        if snag is None:
+            raise HTTPException(status_code=404, detail="snag not found")
+        return snag
+
+    @app.patch("/snags/{snag_id}", tags=["snags"], dependencies=[Depends(require_api_key)])
+    def update_snag(snag_id: str, body: SnagUpdate) -> dict[str, Any]:
+        """Move a snag through its workflow: open → in_progress →
+        ready_for_inspection → closed (or rejected). Reassignment and
+        severity changes ride the same call."""
+        validate_snag_fields(body.status, body.severity)
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise HTTPException(status_code=422, detail="no fields to update")
+        snag = store.update_snag(snag_id, fields)
+        if snag is None:
+            raise HTTPException(status_code=404, detail="snag not found")
+        return snag
+
+    @app.post(
+        "/snags/{snag_id}/photos",
+        tags=["snags"],
+        status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    async def upload_snag_photo(
+        snag_id: str, file: UploadFile = File(...)
+    ) -> dict[str, Any]:
+        """Attach a photo to a snag (before/after evidence). The stored
+        path becomes the snag's media_url; the photo metadata is returned
+        alongside the updated snag."""
+        snag = store.get_snag(snag_id)
+        if snag is None:
+            raise HTTPException(status_code=404, detail="snag not found")
+        if not file.filename:
+            raise HTTPException(status_code=422, detail="photo file is required")
+        try:
+            photo = await file_storage.save(file, snag_id)
+        except UploadTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+        except UnsupportedUploadTypeError as exc:
+            raise HTTPException(status_code=415, detail=str(exc))
+        updated = store.update_snag(snag_id, {"media_url": photo["storage_path"]})
+        return {"snag": updated, "photo": photo}
+
+    # -- variations / dayworks ------------------------------------------------
+    @app.post(
+        "/variations",
+        tags=["variations"],
+        status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    def create_variation(body: VariationCreate) -> dict[str, Any]:
+        validate_project_id(body.project_id)
+        if body.status not in VARIATION_STATUSES:
+            raise HTTPException(
+                status_code=422, detail=f"status must be one of {VARIATION_STATUSES}"
+            )
+        now = _now_iso()
+        variation = {
+            "id": _new_id(),
+            "project_id": body.project_id,
+            "title": body.title,
+            "description": body.description,
+            "delay_hours": body.delay_hours,
+            "cost_impact_flag": body.cost_impact_flag,
+            "estimated_cost": body.estimated_cost,
+            "status": body.status,
+            "created_at": now,
+            "updated_at": now,
+        }
+        try:
+            return store.create_variation(variation)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get(
+        "/projects/{project_id}/variations",
+        tags=["variations"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def list_project_variations(
+        project_id: str,
+        status: Optional[str] = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        validate_project_id(project_id)
+        if status is not None and status not in VARIATION_STATUSES:
+            raise HTTPException(
+                status_code=422, detail=f"status must be one of {VARIATION_STATUSES}"
+            )
+        variations, total = store.list_variations(
+            project_id, status=status, limit=limit, offset=offset
+        )
+        return {
+            "items": variations, "total": total,
+            "estimated_cost_total": round(
+                sum(v.get("estimated_cost") or 0 for v in variations), 2
+            ),
+            "delay_hours_total": round(
+                sum(v.get("delay_hours") or 0 for v in variations), 2
+            ),
+        }
+
+    @app.patch(
+        "/variations/{variation_id}",
+        tags=["variations"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def update_variation(variation_id: str, body: VariationUpdate) -> dict[str, Any]:
+        if body.status is not None and body.status not in VARIATION_STATUSES:
+            raise HTTPException(
+                status_code=422, detail=f"status must be one of {VARIATION_STATUSES}"
+            )
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise HTTPException(status_code=422, detail="no fields to update")
+        variation = store.update_variation(variation_id, fields)
+        if variation is None:
+            raise HTTPException(status_code=404, detail="variation not found")
+        return variation
+
+    # -- diary export & project summary ---------------------------------------
+    def parse_day(value: str, field: str) -> str:
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"{field} must be YYYY-MM-DD")
+
+    def records_in_range(project_id: str, start: str, end: str) -> list[dict[str, Any]]:
+        records, _ = store.list_records(
+            project_id=project_id, date_from=start, date_to=end, limit=500, offset=0
+        )
+        return sorted(records, key=lambda r: r.get("created_at") or "")
+
+    @app.get(
+        "/projects/{project_id}/diary/export",
+        tags=["diary"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def diary_export(
+        project_id: str,
+        date_from: str = Query(..., alias="from", description="YYYY-MM-DD"),
+        date_to: str = Query(..., alias="to", description="YYYY-MM-DD"),
+        format: str = Query(default="md", description="md or csv"),
+    ) -> Any:
+        """Evidence pack: the diary for a date range as Markdown (readable,
+        printable, attachable to a variation/delay submission) or CSV."""
+        from fastapi.responses import PlainTextResponse
+
+        validate_project_id(project_id)
+        start = parse_day(date_from, "from")
+        end = parse_day(date_to, "to")
+        if end < start:
+            raise HTTPException(status_code=422, detail="'to' must not be before 'from'")
+        if format not in ("md", "csv"):
+            raise HTTPException(status_code=422, detail="format must be md or csv")
+        records = records_in_range(project_id, start, end)
+
+        if format == "csv":
+            import csv as csv_module
+            from io import StringIO
+
+            buffer = StringIO()
+            writer = csv_module.writer(buffer)
+            writer.writerow(
+                ["date", "time_utc", "category", "status", "title", "entry",
+                 "raised_by", "attachments"]
+            )
+            for r in records:
+                created = r.get("created_at") or ""
+                writer.writerow([
+                    created[:10], created[11:19], r.get("category"),
+                    r.get("status"), r.get("title") or "",
+                    (r.get("raw_text") or "").replace("\n", " "),
+                    r.get("user_id") or "", len(r.get("attachments") or []),
+                ])
+            return PlainTextResponse(
+                buffer.getvalue(),
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition":
+                        f'attachment; filename="siteshield-diary-{start}-to-{end}.csv"'
+                },
+            )
+
+        snags, _ = store.list_snags(project_id, limit=500, offset=0)
+        snags_in_range = [
+            s for s in snags if start <= (s.get("created_at") or "")[:10] <= end
+        ]
+        variations, _ = store.list_variations(project_id, limit=500, offset=0)
+        variations_in_range = [
+            v for v in variations if start <= (v.get("created_at") or "")[:10] <= end
+        ]
+        lines = [
+            f"# Site diary evidence pack — {start} to {end}",
+            "",
+            f"Project: `{project_id}` · Entries: {len(records)} · "
+            f"Generated: {_now_iso()} · Source: SiteShield",
+            "",
+        ]
+        current_day = None
+        for r in records:
+            day = (r.get("created_at") or "")[:10]
+            if day != current_day:
+                current_day = day
+                lines.extend([f"## {day}", ""])
+            time_part = (r.get("created_at") or "")[11:16]
+            title = f" — {r['title']}" if r.get("title") else ""
+            lines.append(
+                f"- **{time_part} [{r.get('category')}]**{title}: {r.get('raw_text')}"
+            )
+            meta = [f"status: {r.get('status')}", f"by: {r.get('user_id')}"]
+            if r.get("attachments"):
+                meta.append(f"attachments: {len(r['attachments'])}")
+            lines.append(f"  ({'; '.join(meta)})")
+        if snags_in_range:
+            lines.extend(["", "## Snags raised in period", ""])
+            for s in snags_in_range:
+                lines.append(
+                    f"- [{s.get('status')}] {s.get('description')} "
+                    f"(location: {s.get('plot_or_location') or '—'}, "
+                    f"trade: {s.get('trade_assigned') or '—'}, "
+                    f"severity: {s.get('severity') or '—'})"
+                )
+        if variations_in_range:
+            lines.extend(["", "## Variations / dayworks in period", ""])
+            for v in variations_in_range:
+                lines.append(
+                    f"- [{v.get('status')}] {v.get('title')}: "
+                    f"{v.get('description') or ''} "
+                    f"(delay: {v.get('delay_hours') or 0}h, "
+                    f"est. cost: £{v.get('estimated_cost') or 0:,.2f})"
+                )
+        lines.extend([
+            "", "---",
+            "Generated by SiteShield. Entries are timestamped at capture; "
+            "statuses reflect the position at export time.",
+        ])
+        return PlainTextResponse(
+            "\n".join(lines),
+            media_type="text/markdown",
+            headers={
+                "Content-Disposition":
+                    f'attachment; filename="siteshield-diary-{start}-to-{end}.md"'
+            },
+        )
+
+    @app.get(
+        "/projects/{project_id}/summary",
+        tags=["diary"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def project_summary(
+        project_id: str,
+        date_from: Optional[str] = Query(default=None, alias="from"),
+        date_to: Optional[str] = Query(default=None, alias="to"),
+    ) -> dict[str, Any]:
+        """Weekly-report numbers: diary activity, snag position by
+        severity/trade, and variation exposure for a date range
+        (defaults to the last 7 days)."""
+        from datetime import timedelta
+
+        validate_project_id(project_id)
+        today = datetime.now(timezone.utc).date()
+        end = parse_day(date_to, "to") if date_to else today.isoformat()
+        start = (
+            parse_day(date_from, "from")
+            if date_from
+            else (today - timedelta(days=6)).isoformat()
+        )
+        if end < start:
+            raise HTTPException(status_code=422, detail="'to' must not be before 'from'")
+        records = records_in_range(project_id, start, end)
+        snags, snag_total = store.list_snags(project_id, limit=500, offset=0)
+        variations, variation_total = store.list_variations(
+            project_id, limit=500, offset=0
+        )
+        open_snags = [s for s in snags if s.get("status") not in ("closed", "rejected")]
+        return {
+            "project_id": project_id,
+            "from": start,
+            "to": end,
+            "diary": {
+                "entries": len(records),
+                "by_category": {
+                    c: sum(1 for r in records if r.get("category") == c)
+                    for c in CATEGORIES
+                },
+                "by_status": {
+                    s: sum(1 for r in records if r.get("status") == s)
+                    for s in STATUSES
+                },
+                "safety_entries": sum(
+                    1 for r in records if r.get("category") == "safety"
+                ),
+                "delay_mentions": sum(
+                    1 for r in records
+                    if "delay" in (r.get("raw_text") or "").lower()
+                ),
+            },
+            "snags": {
+                "total": snag_total,
+                "open": len(open_snags),
+                "closed": sum(1 for s in snags if s.get("status") == "closed"),
+                "raised_in_period": sum(
+                    1 for s in snags if start <= (s.get("created_at") or "")[:10] <= end
+                ),
+                "open_by_severity": {
+                    sev: sum(1 for s in open_snags if s.get("severity") == sev)
+                    for sev in SNAG_SEVERITIES
+                },
+                "open_by_trade": dict(
+                    Counter(
+                        (s.get("trade_assigned") or "unassigned") for s in open_snags
+                    )
+                ),
+            },
+            "variations": {
+                "total": variation_total,
+                "by_status": {
+                    st: sum(1 for v in variations if v.get("status") == st)
+                    for st in VARIATION_STATUSES
+                },
+                "estimated_cost_total": round(
+                    sum(v.get("estimated_cost") or 0 for v in variations), 2
+                ),
+                "delay_hours_total": round(
+                    sum(v.get("delay_hours") or 0 for v in variations), 2
+                ),
+            },
+        }
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> Any:
