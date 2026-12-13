@@ -30,6 +30,15 @@ Contract (from Mario's original Perplexity session, 2 Oct 2026):
                         diary evidence pack for a date range
   GET  /projects/{project_id}/summary?from=&to=   weekly-report numbers
   POST /ingest/voice    audio upload -> transcript/translation -> record
+  POST /api/v1/process-log  voice transcript -> StructuredSiteEntry (site_logs);
+                        auto-saves to site_logs, response carries
+                        saved/save_error (save failure never fails the AI reply)
+  POST /api/v1/audit-rams   RAMS text -> RamsAuditResult (approval status,
+                        score, CDM 2015 compliance, compliance gaps,
+                        rejection email draft; CRITICAL gap => REJECTED)
+  POST /ai/structure-diary  raw transcript -> structured diary JSON via
+                        AI fallback chain (Gemini -> Groq -> OpenRouter;
+                        see ai_router.py, keys from env)
   GET  /                health check
   /docs                 Swagger UI
 
@@ -349,6 +358,30 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
+def build_site_log_row(
+    project_id: str, raw_transcript: str, entry: dict[str, Any]
+) -> dict[str, Any]:
+    """Map a StructuredSiteEntry onto site_logs columns (migration 003).
+
+    estimated_cost_impact is not produced by the model, so it defaults
+    to 0 for downstream commercial valuation; status starts at DRAFT.
+    """
+    return {
+        "id": _new_id(),
+        "project_id": project_id,
+        "raw_transcript": raw_transcript,
+        "cleaned_english_entry": entry.get("cleaned_english_entry"),
+        "weather_delay_hours": entry.get("weather_delay_hours") or 0,
+        "labour_count": entry.get("labour_count") or 0,
+        "is_variation_trigger": bool(entry.get("is_variation_trigger")),
+        "contract_clause_ref": entry.get("contract_clause_ref"),
+        "estimated_cost_impact": entry.get("estimated_cost_impact") or 0,
+        "commercial_notice_draft": entry.get("commercial_notice_draft"),
+        "status": "DRAFT",
+        "created_at": _now_iso(),
+    }
+
+
 class SQLiteStore:
     """Local SQLite persistence — the zero-config fallback."""
 
@@ -443,6 +476,21 @@ class SQLiteStore:
                     updated_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_variations_project ON variations(project_id);
+                CREATE TABLE IF NOT EXISTS site_logs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    raw_transcript TEXT NOT NULL,
+                    cleaned_english_entry TEXT NOT NULL,
+                    weather_delay_hours REAL NOT NULL DEFAULT 0,
+                    labour_count INTEGER NOT NULL DEFAULT 0,
+                    is_variation_trigger INTEGER NOT NULL DEFAULT 0,
+                    contract_clause_ref TEXT,
+                    estimated_cost_impact REAL NOT NULL DEFAULT 0,
+                    commercial_notice_draft TEXT,
+                    status TEXT NOT NULL DEFAULT 'DRAFT',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_logs_project ON site_logs(project_id);
                 """
             )
             # Migrations for databases created before v1.1.
@@ -451,7 +499,8 @@ class SQLiteStore:
                 conn.execute("ALTER TABLE snags ADD COLUMN updated_at TEXT")
             # Align the projects table with Mario's Supabase schema.
             cols = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
-            for col in ("user_id", "project_name", "project_code", "address", "client_name"):
+            for col in ("user_id", "project_name", "project_code", "address",
+                        "client_name", "contract_type"):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {col} TEXT")
 
@@ -815,6 +864,73 @@ class SQLiteStore:
         data["cost_impact_flag"] = bool(data.get("cost_impact_flag"))
         return data
 
+    # -- site_logs (process-log persistence, Sprint 1) ----------------------
+    def save_site_log(
+        self,
+        *,
+        project_name: str,
+        contract_type: str,
+        raw_transcript: str,
+        entry: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Find/create the project by name+contract_type, insert the log."""
+        contract = (contract_type or "JCT_DB").strip().upper() or "JCT_DB"
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM projects
+                   WHERE (project_name = ? OR name = ?) AND contract_type = ?
+                   ORDER BY created_at LIMIT 1""",
+                (project_name, project_name, contract),
+            ).fetchone()
+            if row is None:
+                # Adopt a same-name project created before contract_type
+                # existed (POST /projects) instead of duplicating it.
+                row = conn.execute(
+                    """SELECT * FROM projects
+                       WHERE (project_name = ? OR name = ?)
+                         AND contract_type IS NULL
+                       ORDER BY created_at LIMIT 1""",
+                    (project_name, project_name),
+                ).fetchone()
+                if row is not None:
+                    conn.execute(
+                        "UPDATE projects SET contract_type = ? WHERE id = ?",
+                        (contract, row["id"]),
+                    )
+            if row is None:
+                project_id = _new_id()
+                conn.execute(
+                    """INSERT INTO projects
+                       (id, name, project_name, contract_type, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (project_id, project_name, project_name, contract, _now_iso()),
+                )
+            else:
+                project_id = row["id"]
+            log = build_site_log_row(project_id, raw_transcript, entry)
+            conn.execute(
+                """INSERT INTO site_logs
+                   (id, project_id, raw_transcript, cleaned_english_entry,
+                    weather_delay_hours, labour_count, is_variation_trigger,
+                    contract_clause_ref, estimated_cost_impact,
+                    commercial_notice_draft, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    log["id"], log["project_id"], log["raw_transcript"],
+                    log["cleaned_english_entry"], log["weather_delay_hours"],
+                    log["labour_count"], 1 if log["is_variation_trigger"] else 0,
+                    log["contract_clause_ref"], log["estimated_cost_impact"],
+                    log["commercial_notice_draft"], log["status"],
+                    log["created_at"],
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM site_logs WHERE id = ?", (log["id"],)
+            ).fetchone()
+            data = dict(saved)
+            data["is_variation_trigger"] = bool(data["is_variation_trigger"])
+            return data
+
 
 class ProjectNotFoundError(ValueError):
     """Raised when a Supabase project_id does not exist in public.projects."""
@@ -1097,6 +1213,84 @@ class SupabaseStore:
         )
         return [_variation_from_db(r) for r in (res.data or [])], int(res.count or 0)
 
+    # -- site_logs (process-log persistence, Sprint 1) ----------------------
+    def _find_or_create_project(self, project_name: str, contract: str) -> str:
+        """Project id for name+contract_type, creating the project if absent.
+
+        Migration 003 (projects.contract_type + site_logs) may not be
+        applied yet: if PostgREST reports the column missing, fall back
+        to name-only lookup/create. Any other error propagates so the
+        endpoint can degrade to saved=false with the real reason.
+        """
+        try:
+            res = (
+                self.client.table("projects")
+                .select("id, contract_type")
+                .eq("project_name", project_name)
+                .eq("contract_type", contract)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:
+            if "contract_type" not in str(exc):
+                raise
+            res = (
+                self.client.table("projects")
+                .select("id")
+                .eq("project_name", project_name)
+                .limit(1)
+                .execute()
+            )
+            if res.data:
+                return res.data[0]["id"]
+            row = {"id": _new_id(), "project_name": project_name}
+            created = self.client.table("projects").insert(row).execute()
+            return created.data[0]["id"] if created.data else row["id"]
+        if res.data:
+            return res.data[0]["id"]
+        # Same-name project with no contract_type yet (created via
+        # POST /projects): adopt it rather than duplicating the project.
+        res = (
+            self.client.table("projects")
+            .select("id, contract_type")
+            .eq("project_name", project_name)
+            .limit(1)
+            .execute()
+        )
+        if res.data and not res.data[0].get("contract_type"):
+            project_id = res.data[0]["id"]
+            self.client.table("projects").update(
+                {"contract_type": contract}
+            ).eq("id", project_id).execute()
+            return project_id
+        row = {
+            "id": _new_id(),
+            "project_name": project_name,
+            "contract_type": contract,
+        }
+        created = self.client.table("projects").insert(row).execute()
+        return created.data[0]["id"] if created.data else row["id"]
+
+    def save_site_log(
+        self,
+        *,
+        project_name: str,
+        contract_type: str,
+        raw_transcript: str,
+        entry: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Insert the processed entry into site_logs (migration 003).
+
+        Raises on any failure (missing table pre-migration, bad keys,
+        projects.user_id NOT NULL, ...) — the endpoint catches and
+        reports saved=false/save_error without failing the AI reply.
+        """
+        contract = (contract_type or "JCT_DB").strip().upper() or "JCT_DB"
+        project_id = self._find_or_create_project(project_name, contract)
+        log = build_site_log_row(project_id, raw_transcript, entry)
+        res = self.client.table("site_logs").insert(log).execute()
+        return res.data[0] if res.data else log
+
 
 def build_store(db_path: Optional[str] = None) -> Any:
     """Supabase when configured, SQLite otherwise."""
@@ -1349,6 +1543,32 @@ def severity_from_confidence(confidence: float) -> str:
     return "low"
 
 
+
+
+class StructureDiaryRequest(BaseModel):
+    """POST /ai/structure-diary body: raw transcript + optional language."""
+
+    transcript: str = Field(min_length=1, max_length=20000)
+    language: Optional[str] = Field(default=None, max_length=16)
+
+
+class VoiceLogRequest(BaseModel):
+    """POST /api/v1/process-log body (Mario reference, 2026-12-13)."""
+
+    project_name: str = Field(min_length=1, max_length=200)
+    contract_type: str = Field(default="JCT_DB", max_length=32)
+    raw_transcript: str = Field(min_length=1, max_length=20000)
+
+
+class RamsAuditRequest(BaseModel):
+    """POST /api/v1/audit-rams body (Mario reference, 2026-12-13)."""
+
+    project_name: str = Field(min_length=1, max_length=200)
+    contractor_name: str = Field(min_length=1, max_length=200)
+    activity_title: str = Field(min_length=1, max_length=200)
+    rams_text: str = Field(min_length=1, max_length=50000)
+
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
@@ -1358,6 +1578,7 @@ def create_app(
     upload_dir: Optional[str] = None,
     api_key: Optional[str] = None,
     store: Any = None,
+    ai_router: Any = None,
 ) -> FastAPI:
     app = FastAPI(
         title="SiteShield API",
@@ -2111,6 +2332,129 @@ def create_app(
                     sum(v.get("delay_hours") or 0 for v in variations), 2
                 ),
             },
+        }
+
+
+    # -- AI routing chain (directive 2026-12-13) ---------------------------
+    def run_ai(call: Any) -> Any:
+        """Run one ai_router call, mapping chain errors to HTTP.
+
+        503 when no provider key is configured; 502 when every configured
+        provider fails or returns schema-invalid JSON.
+        """
+        from ai_router import AllAIProvidersFailed, NoAIProviderConfigured
+
+        try:
+            return call()
+        except NoAIProviderConfigured as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "ai_not_configured",
+                    "missing_env_vars": exc.missing_env_vars,
+                    "hint": "Set at least one provider key (free tiers available).",
+                },
+            )
+        except AllAIProvidersFailed as exc:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "ai_providers_failed", "failures": exc.failures},
+            )
+
+    def get_ai_router() -> Any:
+        from ai_router import AIRouter
+
+        return ai_router if ai_router is not None else AIRouter()
+
+    @app.post(
+        "/ai/structure-diary",
+        tags=["ai"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def ai_structure_diary(body: StructureDiaryRequest) -> dict[str, Any]:
+        """Structure a raw voice-note transcript into a diary entry via the
+        AI fallback chain (Gemini Flash -> Groq Llama-3.3-70B -> OpenRouter
+        free)."""
+        router = get_ai_router()
+        result = run_ai(lambda: router.structure_diary(body.transcript, body.language))
+        return {
+            "diary_entry": result.data.model_dump(mode="json"),
+            "provider": result.provider,
+            "model": result.model,
+            "latency_ms": result.latency_ms,
+        }
+
+    @app.post(
+        "/api/v1/process-log",
+        tags=["ai"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def process_site_log(body: VoiceLogRequest) -> dict[str, Any]:
+        """Voice transcript -> StructuredSiteEntry (site_logs shape) via the
+        AI fallback chain (Gemini 2.5 Flash -> Groq Llama-3.3-70B ->
+        OpenRouter free), Mario's commercial-manager system prompt verbatim.
+        Behind X-API-Key like every other endpoint (reference was open).
+
+        The entry auto-saves into site_logs (project found/created by
+        name+contract_type). Persistence is best-effort: if migration 003
+        is not applied yet or Supabase keys are missing/invalid, the AI
+        response still returns 200 with saved=false and save_error set.
+        """
+        router = get_ai_router()
+        result = run_ai(
+            lambda: router.process_voice_log(
+                body.project_name, body.raw_transcript, body.contract_type
+            )
+        )
+        entry = result.data.model_dump(mode="json")
+        saved = False
+        save_error: Optional[str] = None
+        try:
+            store.save_site_log(
+                project_name=body.project_name,
+                contract_type=body.contract_type,
+                raw_transcript=body.raw_transcript,
+                entry=entry,
+            )
+            saved = True
+        except Exception as exc:  # never fail the AI reply over persistence
+            save_error = f"{type(exc).__name__}: {exc}"[:500]
+            logger.warning(
+                "site_logs save failed for project %r: %s",
+                body.project_name, save_error,
+            )
+        return {
+            "entry": entry,
+            "provider": result.provider,
+            "model": result.model,
+            "latency_ms": result.latency_ms,
+            "saved": saved,
+            "save_error": save_error,
+        }
+
+    @app.post(
+        "/api/v1/audit-rams",
+        tags=["ai"],
+        dependencies=[Depends(require_api_key)],
+    )
+    def audit_rams(body: RamsAuditRequest) -> dict[str, Any]:
+        """RAMS text -> RamsAuditResult via the AI fallback chain
+        (Tier-1 Principal Contractor auditor prompt): approval status,
+        0-100 score, CDM 2015 compliance, categorised compliance gaps
+        and a rejection/conditional-approval email draft. Any CRITICAL
+        gap forces REJECTED. Behind X-API-Key header auth."""
+        router = get_ai_router()
+        result = run_ai(
+            lambda: router.audit_rams(
+                body.project_name, body.contractor_name,
+                body.activity_title, body.rams_text,
+            )
+        )
+        return {
+            "audit": result.data.model_dump(mode="json"),
+            "provider": result.provider,
+            "model": result.model,
+            "latency_ms": result.latency_ms,
         }
 
     @app.exception_handler(Exception)

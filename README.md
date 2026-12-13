@@ -63,11 +63,13 @@ curl -X POST http://localhost:8080/ingest/voice \
   -F "file=@note.m4a"
 ```
 
-Run the test suite (38 tests: classification cases from the original
+Run the test suite (72 tests: classification cases from the original
 session, CRUD, diary rollup, voice stub, auth, projects/snags,
-daily-log mirror, Supabase-mode UUID validation, plus v1.1 snag
+daily-log mirror, Supabase-mode UUID validation, v1.1 snag
 workflow/photos, variations, diary export, project summary, search,
-upload guards and request IDs):
+upload guards and request IDs, the AI fallback chain, and Sprint 1
+site_logs persistence + RAMS audit — all with mocked AI providers,
+no network):
 
 ```bash
 pip install pytest httpx
@@ -96,6 +98,9 @@ pytest -q
 | `/variations` | POST | Record a variation/daywork (`title`, `delay_hours`, `estimated_cost`, `cost_impact_flag`) |
 | `/projects/{project_id}/variations` | GET | Variations with estimated-cost and delay-hour totals |
 | `/variations/{id}` | PATCH | Variation lifecycle: `draft → submitted → agreed` (or `rejected`) |
+| `/ai/structure-diary` | POST | Raw transcript → structured diary JSON via AI fallback chain (below). Body: `{transcript, language?}` |
+| `/api/v1/process-log` | POST | Voice transcript → `StructuredSiteEntry` (site_logs shape, variation shield), auto-saved to `site_logs`. Body: `{project_name, contract_type?, raw_transcript}`; response adds `saved` / `save_error` |
+| `/api/v1/audit-rams` | POST | RAMS audit → `RamsAuditResult`. Body: `{project_name, contractor_name, activity_title, rams_text}` |
 
 `GET /ingest` also takes `q=` for free-text search over note text and
 titles, and list responses carry `has_more` / `next_offset` for paging.
@@ -135,6 +140,10 @@ Secrets, Railway Variables, Render Environment):
 | `SUPABASE_STORAGE_BUCKET` | Attachment bucket name (default `site-attachments`). |
 | `OPENAI_API_KEY` | Real voice transcription + English translation (Whisper). |
 | `DEEPGRAM_API_KEY` | Real voice transcription (Deepgram Nova-2). |
+| `GEMINI_API_KEY` | AI chain provider 1 — Gemini Flash (free tier, Google AI Studio). |
+| `GROQ_API_KEY` | AI chain provider 2 — Groq Llama-3.3-70B (free tier). |
+| `OPENROUTER_API_KEY` | AI chain provider 3 — OpenRouter free models. |
+| `GEMINI_MODEL` / `GROQ_MODEL` / `OPENROUTER_MODEL` | Optional model overrides for the AI chain. |
 | `SITESHIELD_DB_PATH`, `UPLOAD_DIR` | Local SQLite/uploads locations (no-Supabase mode). |
 | `PORT` | Listen port (default 8080). |
 
@@ -238,12 +247,106 @@ Nova-2. With neither, it stores a clearly-marked stub transcript so the
 app flow is testable today. The English text is classified and stored as
 the diary entry; the audio is kept as an attachment.
 
+## AI routing chain
+
+`ai_router.py` implements the directive fallback chain —
+**Gemini Flash → Groq Llama-3.3-70B → OpenRouter free tier** — with
+strict Pydantic JSON schema enforcement. Providers without a key are
+skipped; each configured provider gets one retry, then the chain falls
+through on timeout, rate limit, HTTP error, invalid JSON, or schema
+validation failure. A malformed answer is never returned.
+
+Schemas: `DiaryEntry` (voice-note structuring), `StructuredSiteEntry`
+(voice-log → site_logs columns, migration 003), `VariationRecord`
+(carries JCT Relevant Event/Matter or NEC4 Compensation Event
+Clause 60.1 reference fields), `RamsAuditResult` + `ComplianceGap`
+(RAMS audit, below). All reject extra fields.
+
+`POST /ai/structure-diary` (X-API-Key auth as elsewhere):
+
+```json
+// request
+{"transcript": "duct clash in ceiling void, flame to re-route before friday", "language": "en"}
+// 200 response
+{"diary_entry": {"title": "...", "summary_en": "...", "category": "defect",
+  "safety_flag": false, "confidence": 0.9, "...": "..."},
+ "provider": "gemini", "model": "gemini-2.5-flash", "latency_ms": 812}
+```
+
+`POST /api/v1/process-log` (X-API-Key auth; Mario reference flow
+2026-12-13) runs the same chain with the UK Senior Commercial Manager /
+QS system prompt verbatim and returns the site_logs-shaped entry:
+
+```json
+// request
+{"project_name": "Heathfield House", "contract_type": "JCT_DB",
+ "raw_transcript": "eight lads on site, drawings came late..."}
+// 200 response
+{"entry": {"cleaned_english_entry": "...", "labour_count": 8,
+  "weather_delay_hours": 0.0, "is_variation_trigger": true,
+  "contract_clause_ref": "JCT DB 2016 cl. 2.29.2 — late instruction",
+  "commercial_notice_draft": "..."},
+ "provider": "gemini", "model": "gemini-2.5-flash", "latency_ms": 812,
+ "saved": true, "save_error": null}
+```
+
+Every process-log entry auto-saves into `site_logs`
+(`migrations/003_site_logs_variation_shield.sql`): the project is
+found or created by `project_name` + `contract_type` (a same-name
+project created earlier without a contract type is adopted), and the
+row maps `raw_transcript`, `cleaned_english_entry`,
+`weather_delay_hours`, `labour_count`, `is_variation_trigger`,
+`contract_clause_ref`, `commercial_notice_draft`, with
+`estimated_cost_impact` defaulting to 0 and `status` `DRAFT`.
+Persistence is best-effort and never fails the AI reply: if migration
+003 is not applied yet or Supabase keys are missing/invalid, the
+response is still 200 with `"saved": false` and `"save_error"` set to
+the reason. SQLite mode mirrors the same `site_logs` table locally.
+
+`POST /api/v1/audit-rams` (X-API-Key header auth; Mario reference
+2026-12-13) audits a RAMS with the UK Tier-1 Principal Contractor
+Senior Site Manager & H&S Auditor (SMSTS/NEBOSH) system prompt —
+CDM 2015, HSWA 1974, WAHR 2005, LOLER 1998, COSHH/silica RPE
+face-fit, HSG47 CAT & Genny/permit to dig; generic boilerplate,
+missing PPE ratings (EN388, FFP3 + face-fit, S3), plant/lifting
+competency (CPCS/NPORS, lift plan, exclusion zones), missing
+emergency rescue plan and sequencing contradictions:
+
+```json
+// request
+{"project_name": "Heathfield House", "contractor_name": "SteelCo Ltd",
+ "activity_title": "Structural steel erection", "rams_text": "..."}
+// 200 response
+{"audit": {"approval_status": "REJECTED", "overall_score": 38,
+  "cdm_2015_compliant": false, "summary": "...",
+  "gaps": [{"category": "Plant & Lifting", "severity": "CRITICAL",
+            "issue": "...", "required_amendment": "..."}],
+  "rejection_email_draft": "..."},
+ "provider": "gemini", "model": "gemini-2.5-flash", "latency_ms": 812}
+```
+
+Gap categories are `CDM 2015` / `PPE` / `Plant & Lifting` /
+`Sequencing` / `Emergency`; severities `CRITICAL` / `MAJOR` /
+`ADVISORY`; `overall_score` is enforced 0–100. Any `CRITICAL` gap
+forces `approval_status` to `REJECTED` in schema validation, whatever
+the model returned.
+
+No provider key configured → `503 {"detail": {"error":
+"ai_not_configured", "missing_env_vars": [...]}}`. Every configured
+provider failing → `502` with per-provider reasons. Enable by setting
+any one of `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY`
+(all have free tiers) in the host's environment — no code change.
+
 ## Project layout
 
 ```
 siteshield-backend/
 ├── main.py               FastAPI app (API, classifier, storage, voice)
-├── test_main.py          pytest suite (27 tests)
+├── ai_router.py          AI fallback chain (Gemini -> Groq -> OpenRouter)
+├── test_main.py          pytest suite
+├── test_ai_router.py     AI chain tests (mocked providers, no network)
+├── test_sprint1_backend.py  Sprint 1: site_logs persistence + RAMS audit
+├── migrations/003_site_logs_variation_shield.sql  site_logs + contract_type
 ├── requirements.txt
 ├── .replit               Replit run config
 ├── Dockerfile

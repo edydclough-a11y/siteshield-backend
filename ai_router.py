@@ -1,0 +1,573 @@
+"""
+SiteShield AI routing chain — multi-provider fallback with strict schemas.
+
+Directive (Mario, 2026-12-13): Gemini Flash -> Groq Llama-3.3-70B ->
+OpenRouter free tier, strict Pydantic JSON schema enforcement, zero-cost
+by default. Keys come from the environment only:
+
+    GEMINI_API_KEY       Google AI Studio (free tier)
+    GROQ_API_KEY         Groq console (free tier)
+    OPENROUTER_API_KEY   OpenRouter (free models)
+
+Optional model overrides: GEMINI_MODEL, GROQ_MODEL, OPENROUTER_MODEL.
+
+Behaviour:
+  - Providers are tried in chain order, skipping any without a key.
+  - Each provider gets one retry on transient failure (timeout, 429, 5xx,
+    network error), then the chain falls through to the next provider.
+  - Invalid JSON or a response that fails Pydantic schema validation also
+    falls through — a malformed answer is never returned to the caller.
+  - If no provider key is configured, raises NoAIProviderConfigured
+    listing the missing env vars. If every configured provider fails,
+    raises AllAIProvidersFailed with per-provider reasons.
+  - Returns the validated model plus which provider answered and latency.
+
+Contractual precision (directive rule 2): variation outputs carry explicit
+JCT (Relevant Event / Relevant Matter) or NEC4 (Compensation Event,
+Clause 60.1) reference fields.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Generic, Optional, TypeVar
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+logger = logging.getLogger("siteshield.ai_router")
+
+DEFAULT_TIMEOUT_SECONDS = 30.0
+RETRY_BACKOFF_SECONDS = 0.5
+
+
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
+
+class AIRouterError(Exception):
+    """Base class for AI routing failures."""
+
+
+class NoAIProviderConfigured(AIRouterError):
+    """No provider API key is set in the environment."""
+
+    def __init__(self, missing_env_vars: list[str]) -> None:
+        self.missing_env_vars = missing_env_vars
+        super().__init__(
+            "No AI provider configured. Set at least one of: "
+            + ", ".join(missing_env_vars)
+        )
+
+
+class AllAIProvidersFailed(AIRouterError):
+    """Every configured provider failed (after its retry)."""
+
+    def __init__(self, failures: dict[str, str]) -> None:
+        self.failures = failures
+        detail = "; ".join(f"{name}: {reason}" for name, reason in failures.items())
+        super().__init__(f"All configured AI providers failed. {detail}")
+
+
+class ProviderError(AIRouterError):
+    """One provider attempt failed; the chain may fall through."""
+
+
+# --------------------------------------------------------------------------
+# Output schemas (strict — extra fields rejected)
+# --------------------------------------------------------------------------
+
+class _StrictModel(BaseModel):
+    model_config = {"extra": "forbid"}
+
+
+class DiaryCategory(str, Enum):
+    safety = "safety"
+    defect = "defect"
+    quality = "quality"
+    progress = "progress"
+    environmental = "environmental"
+    general = "general"
+
+
+class DiaryEntry(_StrictModel):
+    """Structured site-diary entry from a raw voice-note transcript."""
+
+    title: str = Field(min_length=1, max_length=160)
+    summary_en: str = Field(
+        min_length=1,
+        description="Clean English summary of the note (translated if needed).",
+    )
+    category: DiaryCategory
+    location_on_site: Optional[str] = None
+    trade_or_contractor: Optional[str] = None
+    action_required: Optional[str] = None
+    action_owner: Optional[str] = None
+    due_hint: Optional[str] = Field(
+        default=None, description="e.g. 'today', 'before Friday pour' — as stated, not invented."
+    )
+    safety_flag: bool = False
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class ContractForm(str, Enum):
+    jct = "JCT"
+    nec4 = "NEC4"
+    unknown = "unknown"
+
+
+class VariationRecord(_StrictModel):
+    """Variation / daywork record with contractual reference fields."""
+
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(min_length=1)
+    instructed_by: Optional[str] = None
+    instruction_reference: Optional[str] = None
+    contract_form: ContractForm = ContractForm.unknown
+    # JCT: e.g. "Relevant Event — JCT SBC/Q 2016 cl. 2.29.6 (statutory
+    # undertaker)" / "Relevant Matter — cl. 4.21". NEC4: e.g.
+    # "Compensation Event — NEC4 ECC cl. 60.1(1) (Project Manager
+    # instruction)". Null when the note gives no contractual hook.
+    contractual_reference: Optional[str] = None
+    delay_hours: Optional[float] = Field(default=None, ge=0)
+    estimated_cost_gbp: Optional[float] = Field(default=None, ge=0)
+    evidence_notes: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class GapCategory(str, Enum):
+    cdm_2015 = "CDM 2015"
+    ppe = "PPE"
+    plant_and_lifting = "Plant & Lifting"
+    sequencing = "Sequencing"
+    emergency = "Emergency"
+
+
+class GapSeverity(str, Enum):
+    critical = "CRITICAL"
+    major = "MAJOR"
+    advisory = "ADVISORY"
+
+
+class ComplianceGap(_StrictModel):
+    """One RAMS compliance gap (Mario reference schema, 2026-12-13)."""
+
+    category: GapCategory
+    severity: GapSeverity
+    issue: str = Field(min_length=1)
+    required_amendment: str = Field(min_length=1)
+
+
+class ApprovalStatus(str, Enum):
+    approved = "APPROVED"
+    approved_with_comments = "APPROVED_WITH_COMMENTS"
+    rejected = "REJECTED"
+
+
+class RamsAuditResult(_StrictModel):
+    """RAMS audit result (Mario reference schema, 2026-12-13)."""
+
+    approval_status: ApprovalStatus
+    overall_score: int = Field(ge=0, le=100)
+    cdm_2015_compliant: bool
+    summary: str = Field(min_length=1)
+    gaps: list[ComplianceGap] = Field(default_factory=list)
+    rejection_email_draft: Optional[str] = Field(
+        default=None,
+        description="Firm rejection / conditional-approval email draft; "
+        "null only when APPROVED with no comments.",
+    )
+
+    @model_validator(mode="after")
+    def _critical_gap_forces_rejection(self) -> "RamsAuditResult":
+        # Hard rule from the auditor prompt, enforced deterministically:
+        # a RAMS with any CRITICAL gap can never be returned as approved,
+        # whatever the model said.
+        if any(g.severity is GapSeverity.critical for g in self.gaps):
+            self.approval_status = ApprovalStatus.rejected
+        return self
+
+
+# Backwards-compatible alias (pre-Sprint-1 name).
+RamsAudit = RamsAuditResult
+
+
+# Mario's RAMS auditor system prompt (2026-12-13 reference).
+RAMS_AUDIT_SYSTEM_PROMPT = """You are a UK Tier-1 Principal Contractor Senior Site Manager & Health and Safety Auditor (SMSTS / NEBOSH qualified). Audit the submitted RAMS (Risk Assessment and Method Statement) rigorously before work starts on site.
+Audit against: CDM 2015, the Health and Safety at Work etc. Act 1974, the Work at Height Regulations 2005 (WAHR), LOLER 1998, COSHH including silica dust controls with RPE face-fit testing, and HSG47 for underground services (CAT & Genny scan and permit to dig).
+Check specifically for: generic boilerplate that is not specific to this activity and site; missing PPE ratings and standards (e.g. EN388 glove ratings, FFP3 with face-fit test for silica, S3 safety footwear); plant and lifting competency (CPCS/NPORS operator cards, lift plan, exclusion zones); a missing emergency rescue plan; and sequencing contradictions within the method statement or against other trades.
+Categorise every gap as CDM 2015, PPE, Plant & Lifting, Sequencing or Emergency, with severity CRITICAL, MAJOR or ADVISORY, the issue, and the exact required amendment.
+If there is any CRITICAL gap, approval_status MUST be REJECTED. Use APPROVED_WITH_COMMENTS only for MAJOR/ADVISORY gaps that can be closed by amendment, and APPROVED only when the RAMS is fit to work to as written.
+Draft a firm rejection or conditional-approval email to the contractor listing the gaps that must be closed before work starts (rejection_email_draft; null only if APPROVED).
+Respond ONLY with valid JSON matching the requested schema."""
+
+
+class StructuredSiteEntry(_StrictModel):
+    """Voice-log entry matching site_logs columns (migration 003).
+
+    Mario reference implementation, 2026-12-13. Field names/types mirror
+    site_logs: cleaned_english_entry, labour_count, weather_delay_hours,
+    is_variation_trigger, contract_clause_ref, commercial_notice_draft.
+    (estimated_cost_impact / status are set downstream, not by the model.)
+    """
+
+    cleaned_english_entry: str = Field(
+        min_length=1,
+        description="Professional UK construction site diary entry",
+    )
+    labour_count: int = Field(default=0, ge=0)
+    weather_delay_hours: float = Field(default=0.0, ge=0)
+    is_variation_trigger: bool = Field(
+        description="True if scope change, delay, or instruction occurred"
+    )
+    contract_clause_ref: Optional[str] = Field(
+        default=None,
+        description="Relevant JCT or NEC4 clause if triggered",
+    )
+    commercial_notice_draft: Optional[str] = Field(
+        default=None,
+        description="Formal early warning or variation notice text",
+    )
+
+
+# Mario's system prompt, verbatim (2026-12-13 reference implementation).
+VOICE_LOG_SYSTEM_PROMPT = """You are a UK Senior Commercial Manager & Quantity Surveyor.
+Convert raw site voice transcripts into formal British English construction diary logs.
+Analyze for commercial risk: if the transcript mentions late drawings, client instructions,
+unforeseen ground conditions, or access delays, flag `is_variation_trigger = true`,
+cite the exact JCT or NEC4 clause, and draft a formal contractual notice protecting the contractor's time and money.
+Respond ONLY with valid JSON matching the requested schema."""
+
+
+SCHEMAS: dict[str, type[BaseModel]] = {
+    "diary_entry": DiaryEntry,
+    "variation_record": VariationRecord,
+    "rams_audit": RamsAuditResult,
+    "structured_site_entry": StructuredSiteEntry,
+}
+
+
+# --------------------------------------------------------------------------
+# Providers
+# --------------------------------------------------------------------------
+
+@dataclass
+class Provider:
+    name: str
+    env_var: str
+    model_env_var: str
+    default_model: str
+    # (api_key, model, system_prompt, user_prompt, timeout) -> raw text
+    call: Callable[[str, str, str, str, float], str]
+
+    @property
+    def api_key(self) -> Optional[str]:
+        key = os.environ.get(self.env_var, "").strip()
+        return key or None
+
+    @property
+    def model(self) -> str:
+        return os.environ.get(self.model_env_var, "").strip() or self.default_model
+
+
+def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any],
+               timeout: float) -> dict[str, Any]:
+    try:
+        response = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+    except httpx.TimeoutException as exc:
+        raise ProviderError(f"timeout after {timeout:.0f}s") from exc
+    except httpx.HTTPError as exc:
+        raise ProviderError(f"network error: {exc.__class__.__name__}") from exc
+    if response.status_code == 429:
+        raise ProviderError("rate limited (HTTP 429)")
+    if response.status_code >= 400:
+        raise ProviderError(f"HTTP {response.status_code}")
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ProviderError("non-JSON HTTP response") from exc
+
+
+def _call_gemini(api_key: str, model: str, system: str, user: str,
+                 timeout: float) -> str:
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent"
+    )
+    data = _post_json(
+        url,
+        {"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        },
+        timeout,
+    )
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ProviderError("unexpected Gemini response shape") from exc
+
+
+def _openai_compatible(url: str) -> Callable[[str, str, str, str, float], str]:
+    def call(api_key: str, model: str, system: str, user: str,
+             timeout: float) -> str:
+        data = _post_json(
+            url,
+            {"Authorization": f"Bearer {api_key}",
+             "Content-Type": "application/json"},
+            {
+                "model": model,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            },
+            timeout,
+        )
+        try:
+            return data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ProviderError("unexpected chat-completions response shape") from exc
+
+    return call
+
+
+def default_providers() -> list[Provider]:
+    """The directive chain: Gemini Flash -> Groq Llama-3.3-70B -> OpenRouter free."""
+    return [
+        Provider(
+            name="gemini",
+            env_var="GEMINI_API_KEY",
+            model_env_var="GEMINI_MODEL",
+            default_model="gemini-2.5-flash",
+            call=_call_gemini,
+        ),
+        Provider(
+            name="groq",
+            env_var="GROQ_API_KEY",
+            model_env_var="GROQ_MODEL",
+            default_model="llama-3.3-70b-versatile",
+            call=_openai_compatible("https://api.groq.com/openai/v1/chat/completions"),
+        ),
+        Provider(
+            name="openrouter",
+            env_var="OPENROUTER_API_KEY",
+            model_env_var="OPENROUTER_MODEL",
+            default_model="meta-llama/llama-3.3-70b-instruct:free",
+            call=_openai_compatible("https://openrouter.ai/api/v1/chat/completions"),
+        ),
+    ]
+
+
+# --------------------------------------------------------------------------
+# Router
+# --------------------------------------------------------------------------
+
+T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class AIRouteResult(Generic[T]):
+    data: T
+    provider: str
+    model: str
+    latency_ms: int
+    attempts: list[str] = field(default_factory=list)
+
+
+def _system_prompt(schema: type[BaseModel], task: str) -> str:
+    return (
+        "You are SiteShield, a UK construction site-diary assistant. "
+        f"Task: {task}\n"
+        "Reply with ONE JSON object only — no markdown fences, no commentary. "
+        "It must validate against this JSON Schema exactly (no extra fields):\n"
+        + json.dumps(schema.model_json_schema())
+        + "\nNever invent facts not present in the input; use null for unknowns. "
+        "Use UK construction terminology (JCT Relevant Events/Matters, NEC4 "
+        "Compensation Events Clause 60.1) where the schema asks for it."
+    )
+
+
+def _parse_and_validate(raw: str, schema: type[T]) -> T:
+    text = raw.strip()
+    if text.startswith("```"):  # tolerate fenced JSON despite instructions
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise ProviderError("invalid JSON in model response") from exc
+    try:
+        return schema.model_validate(payload)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise ProviderError(
+            f"schema validation failed at {first.get('loc')}: {first.get('msg')}"
+        ) from exc
+
+
+class AIRouter:
+    """Fallback chain over configured providers with schema enforcement."""
+
+    def __init__(
+        self,
+        providers: Optional[list[Provider]] = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        retry_backoff_seconds: float = RETRY_BACKOFF_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.providers = providers if providers is not None else default_providers()
+        self.timeout_seconds = timeout_seconds
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self._sleep = sleep
+
+    def configured_providers(self) -> list[Provider]:
+        return [p for p in self.providers if p.api_key]
+
+    def missing_env_vars(self) -> list[str]:
+        return [p.env_var for p in self.providers if not p.api_key]
+
+    def route(
+        self,
+        schema: type[T],
+        task: str,
+        user_prompt: str,
+        system_prompt: Optional[str] = None,
+    ) -> AIRouteResult[T]:
+        """Run the chain until one provider returns schema-valid JSON.
+
+        system_prompt overrides the generated prompt (used verbatim, with
+        the JSON Schema appended so enforcement still holds)."""
+        configured = self.configured_providers()
+        if not configured:
+            raise NoAIProviderConfigured(self.missing_env_vars())
+
+        system = (
+            system_prompt
+            + "\nIt must validate against this JSON Schema exactly "
+              "(no extra fields):\n"
+            + json.dumps(schema.model_json_schema())
+            if system_prompt else _system_prompt(schema, task)
+        )
+        failures: dict[str, str] = {}
+        attempts: list[str] = []
+
+        for provider in configured:
+            last_error: Optional[ProviderError] = None
+            for attempt in (1, 2):  # initial try + one retry
+                attempts.append(f"{provider.name}#{attempt}")
+                started = time.monotonic()
+                try:
+                    raw = provider.call(
+                        provider.api_key or "",
+                        provider.model,
+                        system,
+                        user_prompt,
+                        self.timeout_seconds,
+                    )
+                    data = _parse_and_validate(raw, schema)
+                except ProviderError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "AI provider %s attempt %d failed: %s",
+                        provider.name, attempt, exc,
+                    )
+                    if attempt == 1 and self.retry_backoff_seconds > 0:
+                        self._sleep(self.retry_backoff_seconds)
+                    continue
+                latency_ms = int((time.monotonic() - started) * 1000)
+                logger.info(
+                    "AI route ok via %s (%s) in %d ms",
+                    provider.name, provider.model, latency_ms,
+                )
+                return AIRouteResult(
+                    data=data,
+                    provider=provider.name,
+                    model=provider.model,
+                    latency_ms=latency_ms,
+                    attempts=attempts,
+                )
+            failures[provider.name] = str(last_error) if last_error else "unknown"
+
+        raise AllAIProvidersFailed(failures)
+
+    # -- SiteShield tasks ---------------------------------------------------
+
+    def structure_diary(
+        self, transcript: str, language: Optional[str] = None
+    ) -> AIRouteResult[DiaryEntry]:
+        lang_note = (
+            f" The transcript language is '{language}'; translate the summary "
+            "to English." if language else
+            " If the transcript is not English, translate the summary to English."
+        )
+        return self.route(
+            DiaryEntry,
+            "Structure this raw site voice-note transcript into a diary entry."
+            + lang_note,
+            transcript,
+        )
+
+    def process_voice_log(
+        self,
+        project_name: str,
+        raw_transcript: str,
+        contract_type: str = "JCT_DB",
+    ) -> AIRouteResult[StructuredSiteEntry]:
+        """Mario reference flow: voice transcript -> StructuredSiteEntry
+        (site_logs shape) via the fallback chain, verbatim system prompt."""
+        user_prompt = (
+            f"Project: {project_name} | Contract: {contract_type}\n"
+            f"Transcript: {raw_transcript}"
+        )
+        return self.route(
+            StructuredSiteEntry,
+            "Process this raw site voice transcript into a structured site entry.",
+            user_prompt,
+            system_prompt=VOICE_LOG_SYSTEM_PROMPT,
+        )
+
+    def structure_variation(self, note: str) -> AIRouteResult[VariationRecord]:
+        return self.route(
+            VariationRecord,
+            "Structure this site note into a variation/daywork record, citing "
+            "the JCT Relevant Event/Matter or NEC4 Compensation Event "
+            "(Clause 60.1) reference if the note supports one.",
+            note,
+        )
+
+    def audit_rams(
+        self,
+        project_name: str,
+        contractor_name: str,
+        activity_title: str,
+        rams_text: str,
+    ) -> AIRouteResult[RamsAuditResult]:
+        """Mario reference flow: RAMS text -> RamsAuditResult via the
+        fallback chain, Tier-1 auditor system prompt verbatim."""
+        user_prompt = (
+            f"Project: {project_name}\n"
+            f"Contractor: {contractor_name}\n"
+            f"Activity: {activity_title}\n"
+            f"RAMS text:\n{rams_text}"
+        )
+        return self.route(
+            RamsAuditResult,
+            "Audit this RAMS for a UK construction activity.",
+            user_prompt,
+            system_prompt=RAMS_AUDIT_SYSTEM_PROMPT,
+        )
