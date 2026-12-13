@@ -36,6 +36,10 @@ Contract (from Mario's original Perplexity session, 2 Oct 2026):
   POST /api/v1/audit-rams   RAMS text -> RamsAuditResult (approval status,
                         score, CDM 2015 compliance, compliance gaps,
                         rejection email draft; CRITICAL gap => REJECTED)
+  POST /api/v1/public/audit-rams  same audit, no API key (lead magnet):
+                        + email (validated) / company?, IP rate limit
+                        5/day, lead logged to rams_leads (lead_saved),
+                        optional ALERT_WEBHOOK_URL founder alert
   POST /ai/structure-diary  raw transcript -> structured diary JSON via
                         AI fallback chain (Gemini -> Groq -> OpenRouter;
                         see ai_router.py, keys from env)
@@ -63,6 +67,11 @@ Auth:
     is set. When unset the API runs in documented dev mode (no auth) so
     local testing works out of the box. Set the key before deploying
     publicly.
+  - POST /api/v1/process-log and /api/v1/audit-rams additionally accept
+    a partner key in X-SiteShield-Key, validated by SHA-256 hash
+    against partner_api_keys (migration 004; active flag + daily rate
+    limit). Supabase/table unavailable => partner key 401, X-API-Key
+    path unaffected. POST /api/v1/public/audit-rams needs no key.
 
 Known historical bug fixed here: an earlier backend expected a JSON body
 while the Flutter client sent multipart/form-data, producing HTTP 500s.
@@ -71,6 +80,7 @@ Every ingest endpoint below accepts multipart form-data explicitly.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -81,6 +91,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 from fastapi import (
     Depends,
     FastAPI,
@@ -93,7 +104,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger("siteshield")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -356,6 +367,17 @@ def _now_iso() -> str:
 
 def _new_id() -> str:
     return str(uuid.uuid4())
+
+
+# Sprint 3: public RAMS audit + partner keys (migration 004).
+PUBLIC_AUDIT_DAILY_IP_LIMIT = 5
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def hash_partner_key(partner_key: str) -> str:
+    """SHA-256 hex of a partner key — the only form stored in
+    partner_api_keys.key_hash (see migration 004 for provisioning)."""
+    return hashlib.sha256(partner_key.encode("utf-8")).hexdigest()
 
 
 def build_site_log_row(
@@ -1291,6 +1313,35 @@ class SupabaseStore:
         res = self.client.table("site_logs").insert(log).execute()
         return res.data[0] if res.data else log
 
+    # -- rams_leads / partner_api_keys (Sprint 3, migration 004) ----------
+    def save_rams_lead(self, lead: dict[str, Any]) -> dict[str, Any]:
+        """Insert one public-audit lead. Raises if migration 004 is not
+        applied yet — the endpoint catches and reports lead_saved=false."""
+        res = self.client.table("rams_leads").insert(lead).execute()
+        return res.data[0] if res.data else lead
+
+    def get_partner_api_key(self, key_hash: str) -> Optional[dict[str, Any]]:
+        """Partner-key row for a SHA-256 hash, or None. Raises if
+        migration 004 is not applied yet (caller rejects with 401)."""
+        res = (
+            self.client.table("partner_api_keys")
+            .select("*")
+            .eq("key_hash", key_hash)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    def update_partner_api_key_usage(
+        self, key_id: Any, requests_today: int, last_reset: str
+    ) -> None:
+        """Persist the daily counter after a partner-key request.
+        Read-modify-write (not atomic): a burst of parallel requests
+        can under-count slightly — acceptable at partner volumes."""
+        self.client.table("partner_api_keys").update(
+            {"requests_today": requests_today, "last_reset": last_reset}
+        ).eq("id", key_id).execute()
+
 
 def build_store(db_path: Optional[str] = None) -> Any:
     """Supabase when configured, SQLite otherwise."""
@@ -1569,6 +1620,23 @@ class RamsAuditRequest(BaseModel):
     rams_text: str = Field(min_length=1, max_length=50000)
 
 
+class PublicRamsAuditRequest(RamsAuditRequest):
+    """POST /api/v1/public/audit-rams body: RamsAuditRequest + lead
+    capture. No API key; email is format-validated (422 when bad) so
+    the lead is follow-up-able, company is optional."""
+
+    email: str = Field(min_length=3, max_length=320)
+    company: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        value = value.strip()
+        if not EMAIL_RE.match(value):
+            raise ValueError("email must be a valid email address")
+        return value
+
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
@@ -1619,6 +1687,66 @@ def create_app(
     def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
         if expected_key and x_api_key != expected_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+    def require_api_or_partner_key(
+        x_api_key: Optional[str] = Header(default=None),
+        x_siteshield_key: Optional[str] = Header(
+            default=None, alias="X-SiteShield-Key"
+        ),
+    ) -> None:
+        """Auth for /api/v1/process-log + /api/v1/audit-rams (Sprint 3).
+
+        Either the existing X-API-Key (unchanged; also open in dev mode
+        when SITESHIELD_API_KEY is unset and no partner key is sent) or
+        a partner key in X-SiteShield-Key, validated by SHA-256 hash
+        against partner_api_keys (migration 004): must exist, be
+        active, and be under its daily rate limit (counter resets on a
+        new UTC date, increments per accepted request). When Supabase
+        is not configured or the table is missing the partner key is
+        rejected 401 and the X-API-Key path is unaffected. A partner
+        key over its daily limit gets 429, not 401.
+        """
+        if expected_key and x_api_key == expected_key:
+            return  # first-party key: never consumes partner quota
+        if not x_siteshield_key:
+            require_api_key(x_api_key)  # raises 401, or passes in dev mode
+            return
+        get_partner_key = getattr(store, "get_partner_api_key", None)
+        update_usage = getattr(store, "update_partner_api_key_usage", None)
+        if get_partner_key is None or update_usage is None:
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing X-SiteShield-Key header"
+            )
+        try:
+            row = get_partner_key(hash_partner_key(x_siteshield_key))
+        except Exception as exc:  # table missing / Supabase unreachable
+            logger.warning("partner key lookup failed: %s", exc)
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing X-SiteShield-Key header"
+            )
+        if not row or not row.get("active", True):
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing X-SiteShield-Key header"
+            )
+        today = datetime.now(timezone.utc).date().isoformat()
+        last_reset = str(row.get("last_reset") or "")[:10]
+        requests_today = (
+            int(row.get("requests_today") or 0) if last_reset == today else 0
+        )
+        rate_limit = row.get("rate_limit_per_day")
+        rate_limit = 100 if rate_limit is None else int(rate_limit)
+        if requests_today >= rate_limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Partner API key daily rate limit exceeded",
+            )
+        try:
+            update_usage(row.get("id"), requests_today + 1, today)
+        except Exception as exc:  # fail closed: uncounted use is not allowed
+            logger.warning("partner key usage update failed: %s", exc)
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing X-SiteShield-Key header"
+            )
 
     # -- helpers -----------------------------------------------------------
     def validate_project_id(project_id: str) -> None:
@@ -2392,13 +2520,14 @@ def create_app(
     @app.post(
         "/api/v1/process-log",
         tags=["ai"],
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_api_or_partner_key)],
     )
     def process_site_log(body: VoiceLogRequest) -> dict[str, Any]:
         """Voice transcript -> StructuredSiteEntry (site_logs shape) via the
         AI fallback chain (Gemini 2.5 Flash -> Groq Llama-3.3-70B ->
         OpenRouter free), Mario's commercial-manager system prompt verbatim.
-        Behind X-API-Key like every other endpoint (reference was open).
+        Behind X-API-Key, or a partner X-SiteShield-Key (Sprint 3;
+        reference was open).
 
         The entry auto-saves into site_logs (project found/created by
         name+contract_type). Persistence is best-effort: if migration 003
@@ -2437,17 +2566,8 @@ def create_app(
             "save_error": save_error,
         }
 
-    @app.post(
-        "/api/v1/audit-rams",
-        tags=["ai"],
-        dependencies=[Depends(require_api_key)],
-    )
-    def audit_rams(body: RamsAuditRequest) -> dict[str, Any]:
-        """RAMS text -> RamsAuditResult via the AI fallback chain
-        (Tier-1 Principal Contractor auditor prompt): approval status,
-        0-100 score, CDM 2015 compliance, categorised compliance gaps
-        and a rejection/conditional-approval email draft. Any CRITICAL
-        gap forces REJECTED. Behind X-API-Key header auth."""
+    def run_rams_audit(body: RamsAuditRequest) -> dict[str, Any]:
+        """Shared RAMS audit for the authed + public endpoints."""
         router = get_ai_router()
         result = run_ai(
             lambda: router.audit_rams(
@@ -2461,6 +2581,82 @@ def create_app(
             "model": result.model,
             "latency_ms": result.latency_ms,
         }
+
+    @app.post(
+        "/api/v1/audit-rams",
+        tags=["ai"],
+        dependencies=[Depends(require_api_or_partner_key)],
+    )
+    def audit_rams(body: RamsAuditRequest) -> dict[str, Any]:
+        """RAMS text -> RamsAuditResult via the AI fallback chain
+        (Tier-1 Principal Contractor auditor prompt): approval status,
+        0-100 score, CDM 2015 compliance, categorised compliance gaps
+        and a rejection/conditional-approval email draft. Any CRITICAL
+        gap forces REJECTED. Behind X-API-Key, or a partner
+        X-SiteShield-Key (Sprint 3)."""
+        return run_rams_audit(body)
+
+    # Public-audit IP rate limit (Sprint 3): in-memory (UTC date, IP)
+    # -> attempts. Per-process only (resets on restart, not shared
+    # across instances) — enough to cap free-tier AI abuse for now.
+    public_audit_hits: dict[tuple[str, str], int] = {}
+
+    @app.post("/api/v1/public/audit-rams", tags=["ai"])
+    def public_audit_rams(
+        body: PublicRamsAuditRequest, request: Request
+    ) -> dict[str, Any]:
+        """Public RAMS audit lead magnet (Sprint 3): same audit as
+        /api/v1/audit-rams, no API key. Body adds a format-validated
+        email (422 when bad) and optional company. IP rate limit
+        5/day (429 beyond; attempts count, so failed AI calls still
+        consume quota). The lead is logged to rams_leads when Supabase
+        is configured and migration 004 is applied — otherwise the
+        audit still returns 200 with lead_saved=false. When
+        ALERT_WEBHOOK_URL is set, a best-effort founder alert POSTs
+        {email, company, activity_title, score, gaps_count} there."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        forwarded = request.headers.get("x-forwarded-for", "")
+        client_ip = (
+            forwarded.split(",")[0].strip()
+            or (request.client.host if request.client else "unknown")
+        )
+        for key in [k for k in public_audit_hits if k[0] != today]:
+            del public_audit_hits[key]  # bound memory to today's IPs
+        hits = public_audit_hits.get((today, client_ip), 0)
+        if hits >= PUBLIC_AUDIT_DAILY_IP_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Daily public RAMS audit limit reached "
+                    f"({PUBLIC_AUDIT_DAILY_IP_LIMIT}/day per IP)"
+                ),
+            )
+        public_audit_hits[(today, client_ip)] = hits + 1
+
+        result = run_rams_audit(body)
+        audit = result["audit"]
+        lead = {
+            "email": body.email,
+            "company": body.company,
+            "activity_title": body.activity_title,
+            "score": audit.get("overall_score"),
+            "gaps_count": len(audit.get("gaps") or []),
+        }
+        lead_saved = False
+        save_lead = getattr(store, "save_rams_lead", None)
+        if save_lead is not None:
+            try:
+                save_lead(lead)
+                lead_saved = True
+            except Exception as exc:  # never fail the audit over the lead
+                logger.warning("rams_leads save failed: %s", exc)
+        alert_url = os.environ.get("ALERT_WEBHOOK_URL")
+        if alert_url:
+            try:
+                httpx.post(alert_url, json=lead, timeout=5.0)
+            except Exception as exc:  # best-effort founder alert
+                logger.warning("ALERT_WEBHOOK_URL post failed: %s", exc)
+        return {**result, "lead_saved": lead_saved}
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> Any:
