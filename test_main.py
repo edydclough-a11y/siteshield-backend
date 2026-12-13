@@ -85,6 +85,14 @@ def test_health(client):
     assert res.json()["status"] == "ok"
 
 
+def test_health_ping_lightweight_no_auth(authed_client):
+    # Keep-alive target: exact minimal body, works without X-API-Key
+    # even when auth is enabled.
+    res = authed_client.get("/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
 def test_ingest_creates_classified_record(client):
     res = ingest(client, "Crack in east wall near window 3", title="East Wall Inspection", source="site-walk")
     assert res.status_code == 200

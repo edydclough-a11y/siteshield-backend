@@ -1759,6 +1759,11 @@ def create_app(
             ],
         }
 
+    @app.get("/health", tags=["health"])
+    def health_ping() -> dict[str, str]:
+        # Lightweight keep-alive target: no auth, no DB, no schema parsing.
+        return {"status": "ok"}
+
     @app.post("/ingest", tags=["ingest"], dependencies=[Depends(require_api_key)])
     async def ingest(
         user_id: str = Form(...),
