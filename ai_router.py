@@ -299,6 +299,14 @@ class Provider:
         return os.environ.get(self.model_env_var, "").strip() or self.default_model
 
 
+def _safe_reason(exc: BaseException, secret: str = "") -> str:
+    """Short, secret-free reason string for logs / typed error bodies."""
+    text = " ".join(str(exc).split())[:200]
+    if secret and len(secret) > 8:
+        text = text.replace(secret, "[redacted]")
+    return f"{exc.__class__.__name__}: {text}" if text else exc.__class__.__name__
+
+
 def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any],
                timeout: float) -> dict[str, Any]:
     try:
@@ -307,10 +315,23 @@ def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any],
         raise ProviderError(f"timeout after {timeout:.0f}s") from exc
     except httpx.HTTPError as exc:
         raise ProviderError(f"network error: {exc.__class__.__name__}") from exc
+    except (httpx.InvalidURL, ValueError) as exc:
+        # Bad model name in URL, non-ASCII key in a header, etc. These are
+        # provider-config failures, not server crashes: fall through.
+        raise ProviderError(f"request build error: {_safe_reason(exc)}") from exc
     if response.status_code == 429:
         raise ProviderError("rate limited (HTTP 429)")
     if response.status_code >= 400:
-        raise ProviderError(f"HTTP {response.status_code}")
+        # Include the provider's own error detail (truncated, header
+        # values redacted) so a 502 body is diagnosable without logs.
+        detail = " ".join(response.text.split())[:300]
+        for value in headers.values():
+            if len(value) > 8:
+                detail = detail.replace(value, "[redacted]")
+                detail = detail.replace(value.removeprefix("Bearer "), "[redacted]")
+        raise ProviderError(
+            f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        )
     try:
         return response.json()
     except ValueError as exc:
@@ -443,7 +464,12 @@ def _system_prompt(schema: type[BaseModel], task: str) -> str:
     )
 
 
-def _parse_and_validate(raw: str, schema: type[T]) -> T:
+def _parse_and_validate(raw: Any, schema: type[T]) -> T:
+    if not isinstance(raw, str) or not raw.strip():
+        # Providers can return null/list content (refusal, tool call,
+        # thought-only part). That is a provider failure to fall
+        # through from, never an AttributeError 500.
+        raise ProviderError("empty or non-text model response")
     text = raw.strip()
     if text.startswith("```"):  # tolerate fenced JSON despite instructions
         text = text.strip("`")
@@ -528,6 +554,21 @@ class AIRouter:
                     logger.warning(
                         "AI provider %s attempt %d failed: %s",
                         provider.name, attempt, exc,
+                    )
+                    if attempt == 1 and self.retry_backoff_seconds > 0:
+                        self._sleep(self.retry_backoff_seconds)
+                    continue
+                except Exception as exc:  # never leak a bare 500
+                    # Unexpected provider/parse failure (bad key encoding,
+                    # odd response shape, ...): treat as this provider
+                    # failing so the chain falls through / returns typed
+                    # AllAIProvidersFailed instead of crashing the request.
+                    last_error = ProviderError(
+                        f"unexpected {_safe_reason(exc, provider.api_key or '')}"
+                    )
+                    logger.warning(
+                        "AI provider %s attempt %d failed unexpectedly: %s",
+                        provider.name, attempt, last_error,
                     )
                     if attempt == 1 and self.retry_backoff_seconds > 0:
                         self._sleep(self.retry_backoff_seconds)
@@ -637,6 +678,10 @@ class AIRouter:
                 data=_parse_and_validate(raw, PhotoDiaryResult)
             except ProviderError as exc:
                 last=exc
+                if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
+                continue
+            except Exception as exc:  # never leak a bare 500
+                last=ProviderError(f"unexpected {_safe_reason(exc, provider.api_key or '')}")
                 if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
                 continue
             return AIRouteResult(data=data, provider="gemini", model=provider.model,

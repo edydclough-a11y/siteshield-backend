@@ -406,3 +406,110 @@ def test_process_log_no_providers_503(tmp_path, monkeypatch):
     assert detail["missing_env_vars"] == [
         "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
     ]
+
+
+# --------------------------------------------------------------------------
+# Regression: live public RAMS audit 500 (2026-12-15)
+# Root cause: Dockerfile copied only main.py, so ai_router.py was absent
+# from the deployed image; lazy import -> ModuleNotFoundError -> bare 500
+# on every AI route while /health stayed green. These tests pin both the
+# packaging fix and the graceful-degradation hardening around it.
+# --------------------------------------------------------------------------
+
+def test_dockerfile_ships_ai_router():
+    from pathlib import Path
+
+    dockerfile = (Path(__file__).parent / "Dockerfile").read_text()
+    copy_lines = [
+        line for line in dockerfile.splitlines()
+        if line.strip().upper().startswith("COPY")
+    ]
+    shipped = " ".join(copy_lines)
+    assert "main.py" in shipped
+    assert "ai_router.py" in shipped, (
+        "Dockerfile must COPY ai_router.py or every AI endpoint 500s "
+        "with ModuleNotFoundError in the deployed image"
+    )
+
+
+def test_unexpected_provider_exception_falls_through(monkeypatch):
+    # Non-ProviderError failures (bad key encoding, odd SDK/httpx error)
+    # must fall through the chain, not crash the request.
+    gemini = make_provider(
+        "gemini", UnicodeEncodeError("ascii", "x", 0, 1, "bad key"),
+        monkeypatch,
+    )
+    groq = make_provider("groq", json.dumps(VALID_DIARY), monkeypatch)
+    result = router_with([gemini, groq]).structure_diary("note")
+    assert result.provider == "groq"
+    assert gemini.calls["count"] == 2
+
+
+def test_non_text_provider_response_falls_through(monkeypatch):
+    # Null/list content (refusal, tool call, thought-only part).
+    gemini = make_provider("gemini", None, monkeypatch)
+    groq = make_provider("groq", json.dumps(VALID_DIARY), monkeypatch)
+    result = router_with([gemini, groq]).structure_diary("note")
+    assert result.provider == "groq"
+
+
+def test_all_providers_unexpected_error_is_typed_and_redacted(monkeypatch):
+    secret = "supersecretkey123"
+    gemini = make_provider(
+        "gemini", RuntimeError(f"boom with {secret} inside"),
+        monkeypatch, key=secret,
+    )
+    with pytest.raises(AllAIProvidersFailed) as excinfo:
+        router_with([gemini]).structure_diary("note")
+    failure = excinfo.value.failures["gemini"]
+    assert "RuntimeError" in failure
+    assert secret not in failure
+
+
+def test_public_audit_unexpected_ai_error_is_typed_502_not_500(
+    tmp_path, monkeypatch
+):
+    gemini = make_provider("gemini", RuntimeError("kaboom"), monkeypatch)
+    client = make_client(tmp_path, monkeypatch, [gemini])
+    resp = client.post(
+        "/api/v1/public/audit-rams",
+        json={
+            "project_name": "Heathfield House",
+            "contractor_name": "SteelCo Ltd",
+            "activity_title": "Structural steel erection",
+            "rams_text": "Erect steel with mobile crane; PPE hard hat.",
+            "email": "lead@example.com",
+        },
+    )
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["error"] == "ai_providers_failed"
+    assert "RuntimeError" in detail["failures"]["gemini"]
+
+
+def test_provider_http_error_detail_is_surfaced_and_redacted(monkeypatch):
+    # A 502 body should say *why* the provider rejected the call (bad key,
+    # quota, model) without ever echoing the key itself.
+    import ai_router
+
+    class FakeResponse:
+        status_code = 400
+        text = '{"error": {"message": "API key not valid: supersecretkey123"}}'
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(
+        ai_router.httpx, "post", lambda *a, **k: FakeResponse()
+    )
+    with pytest.raises(ProviderError) as excinfo:
+        ai_router._post_json(
+            "https://example.invalid/v1",
+            {"x-goog-api-key": "supersecretkey123"},
+            {},
+            timeout=1.0,
+        )
+    message = str(excinfo.value)
+    assert message.startswith("HTTP 400")
+    assert "API key not valid" in message
+    assert "supersecretkey123" not in message

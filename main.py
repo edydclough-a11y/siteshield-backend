@@ -2487,9 +2487,25 @@ def create_app(
         """Run one ai_router call, mapping chain errors to HTTP.
 
         503 when no provider key is configured; 502 when every configured
-        provider fails or returns schema-invalid JSON.
+        provider fails or returns schema-invalid JSON; 502 typed
+        ai_unavailable for anything unexpected (including ai_router
+        itself failing to import — live 2026-12-15, when the Docker
+        image shipped main.py without ai_router.py and every AI route
+        returned a bare 500 while /health stayed green). AI failures
+        must never surface as an untyped internal server error.
         """
-        from ai_router import AllAIProvidersFailed, NoAIProviderConfigured
+        try:
+            from ai_router import AllAIProvidersFailed, NoAIProviderConfigured
+        except Exception as exc:
+            logger.exception("ai_router import failed")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": "ai_unavailable",
+                    "exception": type(exc).__name__,
+                    "hint": "AI module failed to load on the server.",
+                },
+            )
 
         try:
             return call()
@@ -2507,9 +2523,34 @@ def create_app(
                 status_code=502,
                 detail={"error": "ai_providers_failed", "failures": exc.failures},
             )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected AI failure")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": "ai_unavailable",
+                    "exception": type(exc).__name__,
+                },
+            )
 
     def get_ai_router() -> Any:
-        from ai_router import AIRouter
+        # Construction sits outside run_ai at every call site, so guard
+        # the import here too: a missing/broken ai_router module is a
+        # typed 502, not a bare 500 (2026-12-15 incident).
+        try:
+            from ai_router import AIRouter
+        except Exception as exc:
+            logger.exception("ai_router import failed")
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": "ai_unavailable",
+                    "exception": type(exc).__name__,
+                    "hint": "AI module failed to load on the server.",
+                },
+            )
 
         return ai_router if ai_router is not None else AIRouter()
 
