@@ -1637,6 +1637,20 @@ class PublicRamsAuditRequest(RamsAuditRequest):
         return value
 
 
+
+class PhotoImage(BaseModel):
+    mime_type: str = Field(pattern=r"^image/(jpeg|png|webp)$")
+    data_base64: str = Field(min_length=100, max_length=6_000_000)
+
+class PhotoDiaryRequest(BaseModel):
+    """POST /api/v1/photo-diary body (Mario, 2026-12-15)."""
+    project_name: str = Field(min_length=1, max_length=200)
+    contract_type: str = Field(default="JCT_DB", max_length=32)
+    date: str = Field(min_length=8, max_length=32)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    today_photos: list[PhotoImage] = Field(min_length=1, max_length=8)
+    previous_photos: list[PhotoImage] = Field(default_factory=list, max_length=8)
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
@@ -2595,6 +2609,33 @@ def create_app(
         gap forces REJECTED. Behind X-API-Key, or a partner
         X-SiteShield-Key (Sprint 3)."""
         return run_rams_audit(body)
+
+
+    @app.post("/api/v1/photo-diary", tags=["ai"],
+              dependencies=[Depends(require_api_or_partner_key)])
+    def photo_diary(body: PhotoDiaryRequest) -> dict[str, Any]:
+        """Today vs previous site photos -> honest photo diary (Gemini
+        vision): achievements, problems, quality praise, safety,
+        formal diary entry, confidence/uncertainties. Visible evidence
+        only. Caps: 8+8 photos, ~4MB each decoded, 12MB total."""
+        import base64 as _b64
+        def decode(photos):
+            out=[]; total=0
+            for ph in photos:
+                raw=ph.data_base64.split(",",1)[-1] if ph.data_base64.startswith("data:") else ph.data_base64
+                try: decoded=_b64.b64decode(raw, validate=True)
+                except Exception: raise HTTPException(422, "photo is not valid base64")
+                if len(decoded)>4_000_000: raise HTTPException(413, "photo exceeds 4MB; compress before sending")
+                total+=len(decoded); out.append((ph.mime_type, raw))
+            return out,total
+        today,t1=decode(body.today_photos); prev,t2=decode(body.previous_photos)
+        if t1+t2>12_000_000: raise HTTPException(413, "photos exceed 12MB total")
+        router=get_ai_router()
+        result=run_ai(lambda: router.photo_diary(body.project_name, body.contract_type, body.date, body.notes, today, prev))
+        return {"photo_diary": result.data.model_dump(mode="json"),
+                "provider": result.provider, "model": result.model,
+                "latency_ms": result.latency_ms,
+                "today_count": len(today), "previous_count": len(prev)}
 
     # Public-audit IP rate limit (Sprint 3): in-memory (UTC date, IP)
     # -> attempts. Per-process only (resets on restart, not shared

@@ -244,11 +244,35 @@ cite the exact JCT or NEC4 clause, and draft a formal contractual notice protect
 Respond ONLY with valid JSON matching the requested schema."""
 
 
+
+class PhotoDiaryResult(_StrictModel):
+    """Photo-diary comparison (Mario, 2026-12-15). Visible evidence only."""
+    achievements: list[str] = Field(default_factory=list)
+    problems: list[str] = Field(default_factory=list)
+    quality_praise: list[str] = Field(default_factory=list)
+    safety_observations: list[str] = Field(default_factory=list)
+    progress_summary: str = Field(min_length=1)
+    diary_entry_text: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+    uncertainties: list[str] = Field(default_factory=list)
+
+PHOTO_DIARY_SYSTEM_PROMPT = """You are a UK Senior Site Manager writing an honest photo site diary.
+You receive PREVIOUS photos first (labelled), then TODAY photos (labelled).
+Compare them and transcribe ONLY realistic, accurate, visibly evidenced change:
+- achievements: work visibly completed/advanced since previous photos (or visibly present today if no previous set).
+- problems: visible defects, snags, incomplete/damaged work, housekeeping or sequencing issues.
+- quality_praise: praise ONLY where workmanship visibly looks well executed (neat, plumb, level, clean, well protected) — say what looks good and why; never praise what you cannot see.
+- safety_observations: visible hazards or good practice (edge protection, PPE, access, storage, trailing leads, openings).
+- progress_summary: short factual summary. diary_entry_text: formal British English site diary entry for the date/project/contract given; reference JCT Relevant Event/Matter or NEC4 Compensation Event Clause 60.1 ONLY if a visible delay/defect genuinely supports it, otherwise no clause claim.
+NEVER invent progress, quantities, trades, labour, weather or completion percentages beyond visible evidence. If photos are unclear, different viewpoints, or change cannot be confirmed, say so in uncertainties and lower confidence. Empty lists are correct when nothing is evidenced.
+Respond ONLY with valid JSON matching the requested schema."""
+
 SCHEMAS: dict[str, type[BaseModel]] = {
     "diary_entry": DiaryEntry,
     "variation_record": VariationRecord,
     "rams_audit": RamsAuditResult,
     "structured_site_entry": StructuredSiteEntry,
+    "photo_diary": PhotoDiaryResult,
 }
 
 
@@ -370,6 +394,25 @@ def default_providers() -> list[Provider]:
         ),
     ]
 
+
+
+def _call_gemini_vision(api_key, model, system, user, images, timeout):
+    """images: list[(label, mime, base64)] -> raw text. Gemini inline_data."""
+    parts=[{"text": user}]
+    for label, mime, b64 in images:
+        parts.append({"text": label})
+        parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+    data=_post_json(
+        "https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent",
+        {"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        {"systemInstruction": {"parts": [{"text": system}]},
+         "contents": [{"role": "user", "parts": parts}],
+         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}},
+        timeout)
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ProviderError("unexpected Gemini vision response shape") from exc
 
 # --------------------------------------------------------------------------
 # Router
@@ -571,3 +614,32 @@ class AIRouter:
             user_prompt,
             system_prompt=RAMS_AUDIT_SYSTEM_PROMPT,
         )
+
+    def photo_diary(self, project_name, contract_type, date, notes,
+                    today_images, previous_images):
+        """today/previous_images: list[(mime, base64)]. Gemini vision only
+        (free tier); honest error if GEMINI_API_KEY unset/fails."""
+        gemini=[p for p in self.providers if p.name=="gemini" and p.api_key]
+        if not gemini:
+            raise NoAIProviderConfigured(["GEMINI_API_KEY"])
+        provider=gemini[0]
+        system=(PHOTO_DIARY_SYSTEM_PROMPT+"\nIt must validate against this JSON Schema exactly (no extra fields):\n"+json.dumps(PhotoDiaryResult.model_json_schema()))
+        user=(f"Project: {project_name} | Contract: {contract_type} | Date: {date}\n"
+              f"Manager notes (context only, verify against photos): {notes or 'none'}\n"
+              f"{len(previous_images)} PREVIOUS photo(s) follow first, then {len(today_images)} TODAY photo(s).")
+        images=([ (f"PREVIOUS photo {i+1}", m, b) for i,(m,b) in enumerate(previous_images)]
+                +[(f"TODAY photo {i+1}", m, b) for i,(m,b) in enumerate(today_images)])
+        last=None; attempts=[]
+        for attempt in (1,2):
+            attempts.append(f"gemini-vision#{attempt}"); started=time.monotonic()
+            try:
+                raw=_call_gemini_vision(provider.api_key or "", provider.model, system, user, images, max(self.timeout_seconds,60.0))
+                data=_parse_and_validate(raw, PhotoDiaryResult)
+            except ProviderError as exc:
+                last=exc
+                if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
+                continue
+            return AIRouteResult(data=data, provider="gemini", model=provider.model,
+                                 latency_ms=int((time.monotonic()-started)*1000), attempts=attempts)
+        raise AllAIProvidersFailed({"gemini": str(last) if last else "vision failed"})
+
