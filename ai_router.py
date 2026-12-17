@@ -396,7 +396,10 @@ def default_providers() -> list[Provider]:
             name="gemini",
             env_var="GEMINI_API_KEY",
             model_env_var="GEMINI_MODEL",
-            default_model="gemini-2.5-flash",
+            # gemini-2.5-flash retired for new users (live 404 on
+            # 2026-12-15; Google directed to gemini-3.5-flash-lite).
+            # Override any time via GEMINI_MODEL without a deploy.
+            default_model="gemini-3.5-flash-lite",
             call=_call_gemini,
         ),
         Provider(

@@ -513,3 +513,13 @@ def test_provider_http_error_detail_is_surfaced_and_redacted(monkeypatch):
     assert message.startswith("HTTP 400")
     assert "API key not valid" in message
     assert "supersecretkey123" not in message
+
+
+def test_default_gemini_model_is_current(monkeypatch):
+    # gemini-2.5-flash 404s for new users (live 2026-12-15); the chain
+    # default must be the model Google directed us to.
+    from ai_router import default_providers
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    gemini = [p for p in default_providers() if p.name == "gemini"][0]
+    assert gemini.model == "gemini-3.5-flash-lite"
