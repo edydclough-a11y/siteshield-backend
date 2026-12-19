@@ -1651,6 +1651,15 @@ class PhotoDiaryRequest(BaseModel):
     today_photos: list[PhotoImage] = Field(min_length=1, max_length=8)
     previous_photos: list[PhotoImage] = Field(default_factory=list, max_length=8)
 
+class PhotoScheduleRequest(BaseModel):
+    """POST /api/v1/photo-schedule body (Mario, 2026-12-19): a batch of
+    photos as base64 data-URL strings; the AI splits them by room and
+    states the works required per photo."""
+    project_name: Optional[str] = Field(default=None, max_length=200)
+    photos: list[str] = Field(min_length=1, max_length=20,
+                              description="Base64 data URLs: "
+                                          "data:image/(jpeg|png|webp);base64,...")
+
 # --------------------------------------------------------------------------
 # App factory
 # --------------------------------------------------------------------------
@@ -2677,6 +2686,49 @@ def create_app(
                 "provider": result.provider, "model": result.model,
                 "latency_ms": result.latency_ms,
                 "today_count": len(today), "previous_count": len(prev)}
+
+    @app.post("/api/v1/photo-schedule", tags=["ai"],
+              dependencies=[Depends(require_api_or_partner_key)])
+    def photo_schedule(body: PhotoScheduleRequest) -> dict[str, Any]:
+        """Batch of photos (base64 data URLs, 1-20) -> photo schedule of
+        works (Gemini vision): one item per photo with the room/area
+        visible, the works required and a visible-condition note.
+        Visible evidence only — the model must never invent hidden
+        defects. Indexes the model failed to return are reported in
+        missing_photo_indexes, never fabricated. Caps: ~4MB per photo
+        decoded, 20MB total."""
+        import base64 as _b64, re as _re
+        data_url_re = _re.compile(
+            r"^data:(image/(?:jpeg|png|webp));base64,(.+)$", _re.DOTALL)
+        images: list[tuple[str, str]] = []
+        total = 0
+        for entry in body.photos:
+            m = data_url_re.match(entry.strip())
+            if not m:
+                raise HTTPException(
+                    422, "each photo must be a base64 data URL "
+                         "(data:image/jpeg|png|webp;base64,...)")
+            mime, raw = m.group(1), m.group(2)
+            try:
+                decoded = _b64.b64decode(raw, validate=True)
+            except Exception:
+                raise HTTPException(422, "photo is not valid base64")
+            if len(decoded) > 4_000_000:
+                raise HTTPException(413, "photo exceeds 4MB; compress before sending")
+            total += len(decoded)
+            images.append((mime, raw))
+        if total > 20_000_000:
+            raise HTTPException(413, "photos exceed 20MB total")
+        router = get_ai_router()
+        result = run_ai(lambda: router.photo_schedule(body.project_name, images))
+        items = result.data.model_dump(mode="json")["items"]
+        returned = {it["photo_index"] for it in items}
+        missing = [i for i in range(len(images)) if i not in returned]
+        return {"items": items,
+                "photo_count": len(images),
+                "missing_photo_indexes": missing,
+                "provider": result.provider, "model": result.model,
+                "latency_ms": result.latency_ms}
 
     # Public-audit IP rate limit (Sprint 3): in-memory (UTC date, IP)
     # -> attempts. Per-process only (resets on restart, not shared

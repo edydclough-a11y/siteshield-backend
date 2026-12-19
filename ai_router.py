@@ -267,12 +267,53 @@ Compare them and transcribe ONLY realistic, accurate, visibly evidenced change:
 NEVER invent progress, quantities, trades, labour, weather or completion percentages beyond visible evidence. If photos are unclear, different viewpoints, or change cannot be confirmed, say so in uncertainties and lower confidence. Empty lists are correct when nothing is evidenced.
 Respond ONLY with valid JSON matching the requested schema."""
 
+
+class PhotoScheduleItem(_StrictModel):
+    """One photo's schedule-of-works analysis (Mario, 2026-12-19)."""
+    photo_index: int = Field(
+        ge=0,
+        description="Index of the photo this item describes, matching the "
+                    "PHOTO index label it was sent with (0-based)",
+    )
+    room: str = Field(
+        min_length=1,
+        description="Room or area visible in the photo, e.g. 'Kitchen', "
+                    "'Bedroom 2', 'External elevation'; 'Unidentified' "
+                    "if it cannot be told from the photo",
+    )
+    works_required: str = Field(
+        min_length=1,
+        description="One concise schedule-of-works line describing the "
+                    "work the photo shows is needed or in progress, "
+                    "based ONLY on visible evidence",
+    )
+    condition_note: str = Field(
+        min_length=1,
+        description="Short note on the visible condition in the photo",
+    )
+
+
+class PhotoScheduleResult(_StrictModel):
+    """Photo schedule of works: one item per input photo (2026-12-19)."""
+    items: list[PhotoScheduleItem] = Field(default_factory=list)
+
+PHOTO_SCHEDULE_SYSTEM_PROMPT = """You are a UK Senior Site Manager building a photo schedule of works.
+You receive a batch of site photos, each labelled with its PHOTO index (0-based, e.g. "PHOTO index 0").
+For EACH photo return exactly one item:
+- photo_index: the index number from that photo's label, exactly as labelled.
+- room: the room or area visible — e.g. "Kitchen", "Bedroom 2", "Bathroom", "Hallway", "Landing", "External elevation", "Roof", "Garden". Use "Unidentified" if the room or area cannot be told from the photo.
+- works_required: ONE concise schedule-of-works line describing the work this photo shows is needed or in progress (e.g. "Strip out existing kitchen units and wall tiles", "Make good plaster to window reveals"). Base it ONLY on visible evidence — never invent hidden defects, quantities, causes or trades you cannot see.
+- condition_note: a short note on visible condition only (e.g. "Walls stripped back to blockwork; debris on floor").
+Return one item for every photo index sent — no more, no fewer, no duplicates.
+Respond ONLY with valid JSON matching the requested schema."""
+
 SCHEMAS: dict[str, type[BaseModel]] = {
     "diary_entry": DiaryEntry,
     "variation_record": VariationRecord,
     "rams_audit": RamsAuditResult,
     "structured_site_entry": StructuredSiteEntry,
     "photo_diary": PhotoDiaryResult,
+    "photo_schedule": PhotoScheduleResult,
 }
 
 
@@ -687,6 +728,46 @@ class AIRouter:
                 last=ProviderError(f"unexpected {_safe_reason(exc, provider.api_key or '')}")
                 if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
                 continue
+            return AIRouteResult(data=data, provider="gemini", model=provider.model,
+                                 latency_ms=int((time.monotonic()-started)*1000), attempts=attempts)
+        raise AllAIProvidersFailed({"gemini": str(last) if last else "vision failed"})
+
+    def photo_schedule(self, project_name, images):
+        """images: list[(mime, base64)] -> per-photo room + works split
+        (Mario, 2026-12-19). All photos go to Gemini vision in ONE call,
+        each labelled with its index. Returned items are filtered to
+        valid, unique photo indexes — a photo the model skipped is NOT
+        invented; the caller can see which indexes are missing. Gemini
+        vision only (free tier); honest error if GEMINI_API_KEY
+        unset/fails."""
+        gemini=[p for p in self.providers if p.name=="gemini" and p.api_key]
+        if not gemini:
+            raise NoAIProviderConfigured(["GEMINI_API_KEY"])
+        provider=gemini[0]
+        system=(PHOTO_SCHEDULE_SYSTEM_PROMPT+"\nIt must validate against this JSON Schema exactly (no extra fields):\n"+json.dumps(PhotoScheduleResult.model_json_schema()))
+        user=(f"Project: {project_name or 'Site'}\n"
+              f"{len(images)} photo(s) follow, labelled PHOTO index 0 to PHOTO index {len(images)-1}. "
+              "Return exactly one item per photo, photo_index matching its label.")
+        labelled=[(f"PHOTO index {i}", m, b) for i,(m,b) in enumerate(images)]
+        last=None; attempts=[]
+        for attempt in (1,2):
+            attempts.append(f"gemini-vision#{attempt}"); started=time.monotonic()
+            try:
+                raw=_call_gemini_vision(provider.api_key or "", provider.model, system, user, labelled, max(self.timeout_seconds,60.0))
+                data=_parse_and_validate(raw, PhotoScheduleResult)
+            except ProviderError as exc:
+                last=exc
+                if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
+                continue
+            except Exception as exc:  # never leak a bare 500
+                last=ProviderError(f"unexpected {_safe_reason(exc, provider.api_key or '')}")
+                if attempt==1 and self.retry_backoff_seconds>0: self._sleep(self.retry_backoff_seconds)
+                continue
+            seen=set(); kept=[]
+            for item in data.items:
+                if 0 <= item.photo_index < len(images) and item.photo_index not in seen:
+                    seen.add(item.photo_index); kept.append(item)
+            data=PhotoScheduleResult(items=kept)
             return AIRouteResult(data=data, provider="gemini", model=provider.model,
                                  latency_ms=int((time.monotonic()-started)*1000), attempts=attempts)
         raise AllAIProvidersFailed({"gemini": str(last) if last else "vision failed"})
